@@ -5477,7 +5477,7 @@ def get_params(args, map_data = None, crystal_symmetry = None,
         crystal.symmetry(tuple(cell), ccp4_map.space_group_number))
     print("New original (full unit cell): "+\
         "  (%7.4f, %7.4f, %7.4f, %7.4f, %7.4f, %7.4f)" %(
-      tracking_data.full_crystal_symmetry.unit_cell.parameters()), file = out)
+      tracking_data.full_crystal_symmetry.unit_cell().parameters()), file = out)
 
     if params.output_files.magnification_map_file:
       file_name = os.path.join(params.output_files.output_directory,
@@ -5490,7 +5490,7 @@ def get_params(args, map_data = None, crystal_symmetry = None,
       #  NOTE: original unit cell and grid
       write_ccp4_map(tracking_data.full_crystal_symmetry,
         file_name, map_data,
-        output_unit_cell_grid = tracking_data.original_unit_cell_grid, )
+        output_unit_cell_grid = tracking_data.full_unit_cell_grid, )
       params.input_files.map_file = file_name
     else:
       raise Sorry("Need a file name to write out magnification_map_file")
