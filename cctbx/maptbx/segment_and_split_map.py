@@ -455,8 +455,10 @@ master_phil = iotbx.phil.parse("""
      magnification = None
        .type = float
        .short_caption = Magnification
-       .help = Magnification to apply to input map.  Input map grid will be \
-                scaled by magnification factor before anything else is done.
+       .help = Magnification to apply to input map.  The cell of the input \
+                map is scaled by the magnification factor after any \
+                sharpening and before everything else. The sharpened map \
+                file is written without it.
 
      b_iso = None
        .type = float
@@ -5097,7 +5099,28 @@ def get_params(args, map_data = None, crystal_symmetry = None,
     return_params_only = None,
     out = sys.stdout):
 
-  """Get parameters from args for auto_sharpening"""
+  """Get parameters from args for auto_sharpening
+
+  Reads the map if map_data is not given, then sharpens and magnifies it
+  as the parameters ask.
+
+  Full cell written with the sharpened and magnified maps: from the map
+  file; with a map file and crystal_symmetry, the cell of crystal_symmetry
+  scaled to the full grid of the file, with the space group of
+  crystal_symmetry for a full map (a NOTE in out if the file has another)
+  and the space group of the file for a box cut from a larger cell;
+  with map_data, crystal_symmetry itself. Sorry if that cell does not fit
+  the space group. The magnified map of a map file gets the space group
+  of the file.
+
+  Returns
+  -------
+  tuple
+    params, map_data, half_map_data_list, pdb_hierarchy, tracking_data and
+    the shifted ncs object. With sharpen_only the return is right after
+    sharpening and the last value is None. With return_params_only, params
+    alone.
+  """
   params = get_params_from_args(args, out = out)
 
   # Set params specifically if coming in from call
@@ -10463,6 +10486,9 @@ def get_target_boxes(si = None, ncs_obj = None, map = None,
   Represent parts to sharpen as boxes with lower, uppper bounds.
   Return: upper_bounds_list, lower_bounds_list,
      centers_cart_ncs_list, centers_cart, all_cart
+  The files of the segmentation are written in
+  <si.output_directory>/segmented_maps (in segmented_maps itself if that
+  is si.output_directory) and its log goes to out.
   """
   print(80*"-", file = out)
   print("Getting segmented map to ID locations for sharpening", file = out)
