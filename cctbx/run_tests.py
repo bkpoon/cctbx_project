@@ -167,12 +167,12 @@ tst_list = [
    "$D/multipolar/regression/tst_multipolar.py",
    "$D/regression/tst_connectivity.py",
    "$D/regression/tst_connectivity_allsym.py",
+   "$D/regression/tst_segment_and_split_map_small_fixes.py",
    "$D/regression/tst_diffuse.py",
    "$D/regression/tst_grm_modifications.py",
    "$D/regression/tst_grm_modifications_rm.py",
    "$D/regression/tst_prepare_map_for_docking.py",
    "$D/regression/tst_segment_and_split_map_get_range.py",
-   "$D/regression/tst_segment_and_split_map_small_fixes.py",
    "$D/regression/tst_wavelength_units.py",
    "$D/regression/tst_xray_scattering_table_pickle.py",
   ]
