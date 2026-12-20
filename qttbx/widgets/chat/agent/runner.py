@@ -11,6 +11,7 @@ The runner owns:
 """
 
 import queue
+import threading
 import traceback
 
 from qttbx.qt import QtCore
@@ -46,16 +47,21 @@ class _Worker(QtCore.QObject):
       User message passed to ``run_turn`` for the turn.
   cancel : CancelToken
       Cancel token for the turn.
+  done : threading.Event
+      Set as the last thing ``run`` does, after ``finished`` was emitted. It
+      is what ``QtAgentRunner.wait_for_idle`` waits on: the thread itself keeps
+      running its event loop until a slot on the GUI thread quits it.
   """
 
   agent_event = QtCore.Signal(object)
   finished = QtCore.Signal()
 
-  def __init__(self, session, user_message, cancel):
+  def __init__(self, session, user_message, cancel, done):
     super().__init__()
     self.session = session
     self.user_message = user_message
     self.cancel = cancel
+    self.done = done
 
   @QtCore.Slot()
   def run(self):
@@ -78,7 +84,10 @@ class _Worker(QtCore.QObject):
         except Exception:
           pass
     finally:
-      self.finished.emit()
+      try:
+        self.finished.emit()
+      finally:
+        self.done.set()
 
 
 class QtAgentRunner(QtCore.QObject):
@@ -120,9 +129,10 @@ class QtAgentRunner(QtCore.QObject):
     manage their own state).
 
   Thread affinity: ``start_turn``, ``cancel``, ``submit_approval``,
-  ``submit_question_answer``, and ``wait_for_idle`` must be called from the
-  GUI thread; they touch ``_thread`` / ``_worker`` / ``_cancel`` which are
-  GUI-thread-owned.
+  ``submit_question_answer``, and ``shutdown`` must be called from the GUI
+  thread; they touch ``_thread`` / ``_worker`` / ``_cancel`` which are
+  GUI-thread-owned. ``wait_for_idle`` touches none of them: it waits on the
+  current turn's event, and is meant for the GUI thread too.
   """
 
   text_delta = QtCore.Signal(str)
@@ -144,6 +154,9 @@ class QtAgentRunner(QtCore.QObject):
     self._thread = None
     self._worker = None
     self._cancel = CancelToken()
+    # Set when the current (or last) turn's worker has returned; None until a
+    # turn has been started. See wait_for_idle.
+    self._worker_done = None
     # Only the question queue still uses the sentinel-flush wake-up; approvals
     # now wake via ApprovalCoordinator.cancel_turn().
     self._question_cancel_queues = [self.session.question_queue]
@@ -169,7 +182,9 @@ class QtAgentRunner(QtCore.QObject):
     if self.is_busy():
       return False
     self._cancel = CancelToken()
-    self._worker = _Worker(self.session, user_message, self._cancel)
+    self._worker_done = threading.Event()         # a fresh one for each turn
+    self._worker = _Worker(self.session, user_message, self._cancel,
+                           self._worker_done)
     self._thread = QtCore.QThread()
     self._worker.moveToThread(self._thread)
     self._thread.started.connect(self._worker.run)
@@ -271,32 +286,48 @@ class QtAgentRunner(QtCore.QObject):
     return self._thread is not None and self._thread.isRunning()
 
   def wait_for_idle(self, timeout_ms=5000):
-    """Block until the current turn finishes.
+    """Block until the current turn's worker has returned.
 
-    Called by the GUI on the conversation-switch and close teardown paths
-    (ChatWindow) and by tests. Must be called from the GUI thread.
+    It promises only that: the worker's ``run`` is over, so nothing more will
+    come from the turn. It does not promise that the runner can take another
+    turn. The worker's thread is torn down by ``_on_worker_finished``, a slot
+    queued to the GUI thread, so until events are processed ``is_busy()`` is
+    still true and ``start_turn`` returns ``False``; readiness is the ``idle``
+    signal. Waiting on the thread instead, as this once did, cannot work from
+    the GUI thread: the slot that quits the thread's event loop is queued to
+    the thread that is blocked in the wait, so every call ran out its timeout.
+
+    The chat window's teardown does not call this; it calls ``shutdown``,
+    which also joins the thread. This is for a caller that only needs the
+    turn to be over, such as a test.
 
     Parameters
     ----------
     timeout_ms : int, optional
         Maximum time to wait, in milliseconds.
+
+    Returns
+    -------
+    bool
+        ``True`` if the worker has returned, or no turn was ever started;
+        ``False`` if the timeout ran out first.
     """
-    if self._thread is None:
-      return
-    self._thread.wait(timeout_ms)
+    done = self._worker_done
+    if done is None:
+      return True
+    return done.wait(timeout_ms / 1000.0)
 
   def shutdown(self, timeout_ms=2000):
     """Synchronously stop and join the worker thread from the GUI thread.
 
-    Unlike ``wait_for_idle`` -- which only ``wait()``s and relies on the queued
-    ``_on_worker_finished`` slot to ``quit()`` the thread's ``exec()`` loop, a
-    slot that cannot run while the GUI thread is blocked in that ``wait()`` --
-    this quits the thread's event loop itself, then joins it. Call it on
+    ``wait_for_idle`` waits for the worker to return and leaves the thread
+    running: its ``exec()`` loop is quit by the queued ``_on_worker_finished``
+    slot, which cannot run while the GUI thread is blocked. This quits the
+    thread's event loop itself, then joins it. Call it on
     teardown (``closeEvent`` / conversation switch, after ``cancel()``) so the
     ``QThread`` is actually finished before the runner/window is destroyed;
-    otherwise ``wait()`` blocks the full timeout and the still-running thread
-    aborts with "QThread: Destroyed while thread is still running". Idempotent;
-    must be called from the GUI thread.
+    otherwise the still-running thread aborts with "QThread: Destroyed while
+    thread is still running". Idempotent; must be called from the GUI thread.
     """
     thread = self._thread
     if thread is None:

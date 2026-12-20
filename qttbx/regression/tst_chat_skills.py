@@ -15,7 +15,7 @@ from libtbx.utils import format_cpu_times, Sorry, null_out
 try:
   import yaml  # noqa: F401
 except ImportError:
-  print("PyYAML not available; skipping")
+  print("Skipped: *: PyYAML not available")
   print("OK")
   sys.exit(0)
 

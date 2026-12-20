@@ -152,6 +152,7 @@ def exercise_log_dir_and_files_are_owner_only():
   0700 and each log file 0600 via an explicit chmod, not the ambient umask.
   POSIX-only (Windows perms don't map)."""
   if os.name != "posix":
+    print("Skipped: exercise_log_dir_and_files_are_owner_only: POSIX only")
     return
   import stat
   tmp = Path(tempfile.mkdtemp())

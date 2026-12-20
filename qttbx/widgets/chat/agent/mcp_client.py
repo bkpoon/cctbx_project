@@ -137,13 +137,32 @@ def _effective_timeout(input, base_timeout):
 
 
 def _derive_risk(raw):
+  """The risk class of an MCP tool, from the hints it was annotated with.
+
+  The hints arrive as an ``mcp`` model or as a plain dict. The model's fields
+  are snake_case under camelCase aliases, so it is dumped by alias: a plain
+  ``model_dump()`` yields ``read_only_hint``, and reading only
+  ``readOnlyHint`` then classes every tool as ``write``. Both spellings are
+  read, so a dict in either one, or a model of a version that names its
+  fields differently, is classed the same.
+
+  Parameters
+  ----------
+  raw : object
+      The tool as listed by the server; its ``annotations`` may be absent.
+
+  Returns
+  -------
+  str
+      ``"destructive"``, ``"read"`` or ``"write"`` (the default).
+  """
   ann = getattr(raw, "annotations", None) or {}
-  # Pydantic models vs plain dicts both supported.
   if not isinstance(ann, dict):
-    ann = getattr(ann, "model_dump", lambda: {})() or {}
-  if ann.get("destructiveHint"):
+    dump = getattr(ann, "model_dump", None)
+    ann = (dump(by_alias=True) if dump is not None else {}) or {}
+  if ann.get("destructiveHint") or ann.get("destructive_hint"):
     return "destructive"
-  if ann.get("readOnlyHint"):
+  if ann.get("readOnlyHint") or ann.get("read_only_hint"):
     return "read"
   return "write"
 

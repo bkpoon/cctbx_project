@@ -14,7 +14,7 @@ from libtbx.utils import format_cpu_times, null_out, Sorry
 try:
   import fastmcp                                          # noqa: F401
 except ImportError:
-  print("fastmcp not available; skipping")
+  print("Skipped: *: fastmcp not installed")
   print("OK")
   sys.exit(0)
 
@@ -300,7 +300,29 @@ def exercise_empty_command_raises_clear_sorry():
 def exercise_risk_derived_from_annotations():
   """The fastmcp tool annotations (readOnlyHint / destructiveHint)
   must propagate into McpServerConnection.risk_for() so the approval
-  card can colour-code by risk."""
+  card can colour-code by risk.
+
+  The derivation is checked first on each shape the hints arrive in: the
+  ``mcp`` model, whose fields are snake_case under camelCase aliases (so a
+  plain ``model_dump()`` loses the names the wire uses), and a plain dict in
+  either spelling."""
+  from types import SimpleNamespace
+  from mcp.types import ToolAnnotations
+  from qttbx.widgets.chat.agent.mcp_client import _derive_risk
+
+  def tool(annotations):
+    return SimpleNamespace(annotations=annotations)
+  assert _derive_risk(tool(ToolAnnotations(readOnlyHint=True))) == "read"
+  assert _derive_risk(
+    tool(ToolAnnotations(destructiveHint=True))) == "destructive"
+  for key in ("readOnlyHint", "read_only_hint"):
+    assert _derive_risk(tool({key: True})) == "read", key
+  for key in ("destructiveHint", "destructive_hint"):
+    assert _derive_risk(tool({key: True})) == "destructive", key
+  assert _derive_risk(tool({"readOnlyHint": False})) == "write"
+  assert _derive_risk(tool(None)) == "write"
+  assert _derive_risk(SimpleNamespace()) == "write"     # no annotations at all
+
   tmp = tempfile.mkdtemp()
   try:
     conn = _conn(tmp, _build_risk_app())

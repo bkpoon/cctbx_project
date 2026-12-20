@@ -11,7 +11,7 @@ from libtbx.utils import format_cpu_times
 try:
   from qttbx.qt import QtWidgets
 except ImportError:
-  print("PySide2/PySide6 not available; skipping")
+  print("Skipped: *: PySide2/PySide6 not available")
   print("OK")
   sys.exit(0)
 
@@ -210,7 +210,14 @@ def exercise_search_button_next_to_attach_emits_signal():
   w.show()
   app.processEvents()
   assert w._search_btn.x() < w._attach_btn.x()
-  assert w._search_btn.y() == w._attach_btn.y()
+  # Same row, judged by the vertical centers. The tops need not be equal:
+  # where the emoji glyph is taller than a line of text (Linux with Noto
+  # Color Emoji: 24 px against 21) the emoji buttons are 31 px high, the
+  # '@' button 28, and the row centers the shorter one a pixel lower. Rows
+  # are a whole button height apart, so one pixel still tells them apart.
+  search, attach = w._search_btn.geometry(), w._attach_btn.geometry()
+  assert abs(search.center().y() - attach.center().y()) <= 1, (
+    search, attach)
   # Focus proxy: focusing the composite lands in the editor (used by
   # the search bar's close-refocus path).
   assert w.focusProxy() is w._edit

@@ -522,6 +522,7 @@ def exercise_atomic_replace_fails_fast_on_posix():
   Revert-proof: an unconditional retry loop calls os.replace many times over ~2s
   before re-raising, so both the call-count and the elapsed assertion fail."""
   if os.name != "posix":
+    print("Skipped: exercise_atomic_replace_fails_fast_on_posix: POSIX only")
     return                                   # the retry is a Windows-only concession
   from qttbx.widgets.chat.agent.storage import _atomic_replace
   calls = []
@@ -1294,7 +1295,8 @@ def exercise_delete_refuses_symlink_escape():
     try:
       os.symlink(outside, link)
     except (OSError, NotImplementedError):
-      print("symlink not supported; skipping escape check")
+      print("Skipped: exercise_delete_refuses_symlink_escape: "
+            "symlinks are not supported here")
       return
     try:
       storage.delete("evil")
@@ -1315,6 +1317,7 @@ def exercise_conversation_tree_is_owner_only():
   traversal into every conversation beneath -- and message files 0600.
   POSIX-only (Windows perms don't map)."""
   if os.name != "posix":
+    print("Skipped: exercise_conversation_tree_is_owner_only: POSIX only")
     return
   import stat
   tmp, storage = _new_storage()
@@ -1337,7 +1340,77 @@ def exercise_conversation_tree_is_owner_only():
     shutil.rmtree(tmp)
 
 
+class _HomeIs(object):
+  """Run a block with the home directory and the working directory in scratch
+  directories, and the two path settings cleared."""
+  _KEYS = ("HOME", "USERPROFILE", "PHENIX_PROJECT_DIR", "PHENIX_AGENT_HOME")
+
+  def __enter__(self):
+    import os
+    self.home, self.cwd = tempfile.mkdtemp(), tempfile.mkdtemp()
+    self._saved = dict((k, os.environ.get(k)) for k in self._KEYS)
+    self._old_cwd = os.getcwd()
+    os.environ["HOME"] = os.environ["USERPROFILE"] = self.home
+    os.environ.pop("PHENIX_PROJECT_DIR", None)
+    os.environ.pop("PHENIX_AGENT_HOME", None)
+    os.chdir(self.cwd)
+    return self
+
+  def __exit__(self, *exc):
+    import os
+    os.chdir(self._old_cwd)
+    for k, v in self._saved.items():
+      if v is None:
+        os.environ.pop(k, None)
+      else:
+        os.environ[k] = v
+    shutil.rmtree(self.home, ignore_errors=True)
+    shutil.rmtree(self.cwd, ignore_errors=True)
+
+
+def exercise_a_tilde_in_a_path_setting_is_the_home_directory():
+  """``~`` in ``--project-dir``, in an embedding GUI's project directory, in
+  ``PHENIX_PROJECT_DIR`` and in ``PHENIX_AGENT_HOME`` is the user's home
+  directory. ``Path.resolve()`` alone made it a directory named ``~`` under
+  the working directory, and a project's chat data went there."""
+  import os
+  from qttbx.widgets.chat.agent.paths import chat_root_for, resolve_project_dir
+  with _HomeIs() as at:
+    home = Path(at.home).resolve()
+    assert resolve_project_dir(cli_arg="~/p") == home / "p"
+    assert resolve_project_dir(embedded_arg="~/p") == home / "p"
+    os.environ["PHENIX_PROJECT_DIR"] = "~/p"
+    assert resolve_project_dir() == home / "p"
+    os.environ["PHENIX_AGENT_HOME"] = "~/h"
+    root = chat_root_for(home / "p")
+    assert root.resolve() == home / "h", root
+    # The expanded path itself, before anything resolves it. Not a search
+    # for "~": a scratch path may hold one, as the 8.3 short names of a
+    # Windows TEMP do (RUNNER~1).
+    assert root == Path(at.home) / "h", root
+    assert not (Path(at.cwd) / "~").exists()
+
+
+def exercise_a_tilde_name_that_is_no_user_stays_a_name():
+  """``~name`` is a home directory only when there is such a user. Otherwise
+  it is a file name like any other, as it is to a shell. ``Path.expanduser``
+  raises there, which ended ``--project-dir=~run1`` in a traceback."""
+  import os
+  from qttbx.widgets.chat.agent.paths import chat_root_for, resolve_project_dir
+  name = "~no_such_user_for_this_test"
+  with _HomeIs() as at:
+    cwd = Path(at.cwd).resolve()
+    assert resolve_project_dir(cli_arg=name) == cwd / name
+    assert resolve_project_dir(embedded_arg=name + "/p") == cwd / name / "p"
+    os.environ["PHENIX_PROJECT_DIR"] = name
+    assert resolve_project_dir() == cwd / name
+    os.environ["PHENIX_AGENT_HOME"] = name
+    assert chat_root_for(cwd) == Path(name)
+
+
 def exercise():
+  exercise_a_tilde_in_a_path_setting_is_the_home_directory()
+  exercise_a_tilde_name_that_is_no_user_stays_a_name()
   exercise_lazy_directory_creation()
   exercise_conversation_tree_is_owner_only()
   exercise_save_then_load_roundtrip()
