@@ -16,7 +16,7 @@ from libtbx.utils import format_cpu_times
 try:
   from qttbx.qt import QtCore, QtWidgets
 except ImportError:
-  print("PySide2/PySide6 not available; skipping")
+  print("Skipped: *: PySide2/PySide6 not available")
   print("OK")
   sys.exit(0)
 

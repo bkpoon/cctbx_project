@@ -5,7 +5,7 @@ import sys
 try:
   from qttbx.qt.QtWidgets import QApplication
 except ImportError:
-  print("PySide2/PySide6 not available; skipping")
+  print("Skipped: *: PySide2/PySide6 not available")
   print("OK")
   sys.exit(0)
 
@@ -1896,7 +1896,8 @@ def exercise_widget_same_filename_two_types():
     w.add_file(cif_path, data_type="restraint")
   except Exception as e:
     # If DataManager doesn't accept this CIF as restraint, skip
-    print("exercise_widget_same_filename_two_types SKIPPED (%s)" % e)
+    print("Skipped: exercise_widget_same_filename_two_types: "
+          "the file was refused as a restraint (%s)" % e)
     return
 
   # Also add as model (PDB-style)
@@ -1905,15 +1906,15 @@ def exercise_widget_same_filename_two_types():
   except Exception:
     # if any_file can't classify the cif as a model, the data_type override
     # forces it; if DataManager refuses, skip
-    print("exercise_widget_same_filename_two_types SKIPPED "
-          "(model parse failed)")
+    print("Skipped: exercise_widget_same_filename_two_types: "
+          "model parse failed")
     return
 
   # Check row count: should be 2 (one per data type)
   rc = w._table_model.rowCount()
   if rc != 2:
-    print("exercise_widget_same_filename_two_types SKIPPED "
-          "(rc=%d, expected 2)" % rc)
+    print("Skipped: exercise_widget_same_filename_two_types: "
+          "rc=%d, expected 2" % rc)
     return
 
   # Verify both rows exist. Use the canonical accessors so the
@@ -1934,8 +1935,8 @@ def exercise_widget_same_filename_two_types():
   remaining = w._table_model.rowCount()
   if remaining == 0:
     # remove_file removed both -- spec ambiguity. Document and skip.
-    print("exercise_widget_same_filename_two_types SKIPPED "
-          "(remove_file removed all instances)")
+    print("Skipped: exercise_widget_same_filename_two_types: "
+          "remove_file removed all instances")
     return
   assert remaining == 1
   print("exercise_widget_same_filename_two_types OK")

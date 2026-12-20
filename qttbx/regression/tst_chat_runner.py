@@ -15,7 +15,7 @@ from libtbx.utils import format_cpu_times, null_out
 try:
   from qttbx.qt import QtCore, QtWidgets
 except ImportError:
-  print("PySide2/PySide6 not available; skipping")
+  print("Skipped: *: PySide2/PySide6 not available")
   print("OK")
   sys.exit(0)
 
@@ -544,6 +544,213 @@ def exercise_shutdown_joins_worker_without_event_loop():
     shutil.rmtree(tmp)
 
 
+class _TimedAgent(Agent):
+  """Yields one TurnDone after ``delay`` seconds, or parks until ``release``
+  is set when ``delay`` is None (it ignores the cancel token on purpose)."""
+  name = "timed"
+  model = "timed-1"
+
+  def __init__(self, delay, release=None):
+    self._delay = delay
+    self._release = release
+
+  def stream_turn(self, conversation, tools, cancel):
+    import time
+    if self._delay is None:
+      self._release.wait()
+    else:
+      time.sleep(self._delay)
+    yield TurnDone(stop_reason="end_turn")
+
+  def resolve_credentials(self, cli_override=None):
+    return "k"
+
+  def credentials_dialog_class(self):
+    return object
+
+
+def _timed_runner(tmp, delay, release=None):
+  storage = ConversationStorage(project_dir=tmp, log=null_out())
+  conv = Conversation.new(profile_name="t", model="timed-1")
+  session = AgentSession(
+    agent=_TimedAgent(delay, release), conversation=conv, storage=storage,
+    tools=ToolRegistry(log=null_out()), policy=ToolPolicy(default="ask"),
+    profile=None, log=null_out())
+  return QtAgentRunner(session), session
+
+
+def _user():
+  return Message(role="user", timestamp=now(),
+                 content=[ContentBlock(type="text", data={"text": "hi"})])
+
+
+def exercise_wait_for_idle_returns_true_as_soon_as_the_worker_returns():
+  """wait_for_idle used to wait on the QThread, whose event loop is only quit
+  by a slot queued to the very thread that is blocked waiting: every call
+  burned its whole timeout. It now waits for the worker's run() to return."""
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  init_default_app_font(app)
+  tmp = tempfile.mkdtemp()
+  try:
+    runner, _ = _timed_runner(tmp, 0.05)
+    assert runner.wait_for_idle(timeout_ms=5000) is True   # no turn ever ran
+    clock = QtCore.QElapsedTimer()
+    clock.start()
+    assert runner.start_turn(_user()) is True
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    assert clock.elapsed() < 1000, clock.elapsed()
+    clock.restart()
+    assert runner.wait_for_idle(timeout_ms=5000) is True   # a second wait
+    assert clock.elapsed() < 100, clock.elapsed()
+    _pump(app)
+    assert not runner.is_busy()
+  finally:
+    shutil.rmtree(tmp)
+
+
+def exercise_wait_for_idle_returns_false_at_the_timeout():
+  import threading
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  init_default_app_font(app)
+  tmp = tempfile.mkdtemp()
+  release = threading.Event()
+  try:
+    runner, _ = _timed_runner(tmp, None, release)
+    runner.start_turn(_user())
+    clock = QtCore.QElapsedTimer()
+    clock.start()
+    assert runner.wait_for_idle(timeout_ms=300) is False
+    assert 250 <= clock.elapsed() < 2000, clock.elapsed()
+    release.set()                       # the worker may go now
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    _pump(app)
+  finally:
+    release.set()
+    shutil.rmtree(tmp)
+
+
+def exercise_each_turn_waits_on_its_own_event():
+  """The wait is for the turn in flight. An event kept from the turn before
+  is already set, so every wait after the first turn would return at once."""
+  import threading
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  init_default_app_font(app)
+  tmp = tempfile.mkdtemp()
+  release = threading.Event()
+  try:
+    runner, session = _timed_runner(tmp, 0.05)
+    runner.start_turn(_user())
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    _pump(app)                                    # torn down: ready again
+    session.agent._delay, session.agent._release = None, release
+    assert runner.start_turn(_user()) is True     # this one parks
+    assert runner.wait_for_idle(timeout_ms=200) is False
+    release.set()
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    _pump(app)
+  finally:
+    release.set()
+    shutil.rmtree(tmp)
+
+
+def exercise_the_worker_is_done_only_after_it_said_finished():
+  """finished, then done: a caller that returns from wait_for_idle and then
+  processes events finds the teardown already queued."""
+  import threading
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  init_default_app_font(app)
+  tmp = tempfile.mkdtemp()
+  release = threading.Event()
+  try:
+    runner, _ = _timed_runner(tmp, None, release)
+    runner.start_turn(_user())
+    done, seen = runner._worker_done, []
+    # A direct connection runs in the worker's thread, inside the emit.
+    runner._worker.finished.connect(
+      lambda: seen.append(done.is_set()), QtCore.Qt.DirectConnection)
+    release.set()
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    assert seen == [False], seen
+    _pump(app)
+    assert not runner.is_busy()
+  finally:
+    release.set()
+    shutil.rmtree(tmp)
+
+
+def exercise_wait_for_idle_does_not_promise_the_next_turn():
+  """It says the worker has returned, not that the runner is ready: the
+  teardown is a queued slot, so until events are processed the runner is
+  still busy and refuses a turn. Readiness is the idle signal."""
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  init_default_app_font(app)
+  tmp = tempfile.mkdtemp()
+  try:
+    runner, session = _timed_runner(tmp, 0.05)
+    idles = []
+    runner.idle.connect(lambda: idles.append(runner.is_busy()))
+    runner.start_turn(_user())
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    assert idles == [], idles                     # no event was processed
+    assert runner.start_turn(_user()) is False    # still tearing down
+    session.question_queue.put("a click that arrived during teardown")
+    _pump(app)
+    assert idles == [False], idles                # idle, and not busy by then
+    assert session.question_queue.empty()         # drained before idle
+    assert runner.start_turn(_user()) is True     # now it is ready
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    _pump(app)
+    assert idles == [False, False], idles
+  finally:
+    shutil.rmtree(tmp)
+
+
+def exercise_shutdown_after_a_successful_wait_is_prompt():
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  init_default_app_font(app)
+  tmp = tempfile.mkdtemp()
+  try:
+    runner, _ = _timed_runner(tmp, 0.05)
+    runner.start_turn(_user())
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    clock = QtCore.QElapsedTimer()
+    clock.start()
+    runner.shutdown(timeout_ms=3000)              # no event-loop pump before
+    assert clock.elapsed() < 1000, clock.elapsed()
+    assert runner._thread is None and not runner.is_busy()
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    _pump(app)                                    # the queued slot is harmless
+    assert not runner.is_busy()
+  finally:
+    shutil.rmtree(tmp)
+
+
+def exercise_a_retry_started_from_idle_fires_exactly_once():
+  """The chat window starts its deferred auth retry from a slot on idle. One
+  turn gives one idle, and the slot may start the next turn synchronously."""
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  init_default_app_font(app)
+  tmp = tempfile.mkdtemp()
+  try:
+    runner, _ = _timed_runner(tmp, 0.05)
+    idles, retries = [], []
+
+    def on_idle():
+      idles.append(True)
+      if len(idles) == 1:
+        retries.append(runner.start_turn(_user()))
+    runner.idle.connect(on_idle)
+    runner.start_turn(_user())
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    _pump(app)                                    # idle -> the retry starts
+    assert retries == [True], retries
+    assert runner.wait_for_idle(timeout_ms=5000) is True
+    _pump(app)
+    assert len(idles) == 2 and retries == [True], (idles, retries)
+  finally:
+    shutil.rmtree(tmp)
+
+
 def exercise():
   exercise_emits_text_delta_then_turn_done()
   exercise_cancel_stops_the_turn()
@@ -557,6 +764,13 @@ def exercise():
   exercise_stray_approval_after_turn_end_is_dropped()
   exercise_stale_deny_and_stop_does_not_cancel_unrelated_turn()
   exercise_shutdown_joins_worker_without_event_loop()
+  exercise_wait_for_idle_returns_true_as_soon_as_the_worker_returns()
+  exercise_wait_for_idle_returns_false_at_the_timeout()
+  exercise_each_turn_waits_on_its_own_event()
+  exercise_the_worker_is_done_only_after_it_said_finished()
+  exercise_wait_for_idle_does_not_promise_the_next_turn()
+  exercise_shutdown_after_a_successful_wait_is_prompt()
+  exercise_a_retry_started_from_idle_fires_exactly_once()
 
 
 if __name__ == "__main__":

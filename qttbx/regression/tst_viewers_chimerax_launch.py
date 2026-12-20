@@ -146,6 +146,8 @@ def exercise_own_coalition():
   port from a coalition of its own, and close_viewer's communicate() works
   on its handle."""
   if not launchd_tests_can_run():
+    print("Skipped: exercise_own_coalition: "
+          "launchd tests cannot run in this login session")
     return
   with tempfile.TemporaryDirectory() as tmp:
     viewer = chimerax.ChimeraXViewer()
