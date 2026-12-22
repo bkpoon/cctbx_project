@@ -536,7 +536,7 @@ def exercise_approval_cards_coalesce_only_within_a_batch():
 def exercise_same_batch_after_decision_starts_a_fresh_card():
   """Multi-tool turns dispatch serially: the session emits approval
   request 2 only AFTER request 1 has been decided and its card hidden
-  (it blocks on the approval queue between tools). A second same-batch
+  (it waits for each tool's approval in turn). A second same-batch
   request must therefore get its own fresh card -- appending it to the
   already-decided, hidden card strands the request and hangs the turn
   (the multi-tool approval deadlock)."""

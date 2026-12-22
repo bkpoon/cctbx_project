@@ -19,7 +19,9 @@ except ImportError:
   print("OK")
   sys.exit(0)
 
+from qttbx.regression.chat_test_support import hold_conversation
 from qttbx.widgets.chat.agent.base import Agent, ToolSpec
+from qttbx.widgets.chat.agent.turn import CANCELLING
 from qttbx.widgets.font_init import init_default_app_font
 from qttbx.widgets.chat.agent.conversation import (
   ContentBlock, Conversation, Message, now)
@@ -58,9 +60,11 @@ def _make_session(events, tmp):
   registry = ToolRegistry(log=null_out())
   policy = ToolPolicy(default="ask")
   agent = _ScriptedAgent(events)
-  return AgentSession(
+  session = AgentSession(
     agent=agent, conversation=conv, storage=storage, tools=registry,
-    policy=policy, profile=None, log=null_out()), conv
+    policy=policy, profile=None, log=null_out())
+  hold_conversation(session=session)
+  return session, conv
 
 
 def _pump(app, ms=200):
@@ -132,9 +136,11 @@ def exercise_cancel_stops_the_turn():
     assert not runner.is_busy()
     # The streamed delta reached the GUI slot (so the cancel could fire) ...
     assert received == ["hello"], received
-    # ... and runner.cancel() set the token the worker polls. Going idle alone
-    # does not prove the cancel path ran.
-    assert runner._cancel.is_set()
+    # ... and runner.cancel() reached the turn. Going idle alone does not
+    # prove the cancel path ran. The reason is on the outcome either way: the
+    # token was set if the worker was still running, and the cancel is kept
+    # as a veto if this short scripted turn had already closed.
+    assert runner.turn.outcome.driver_cancel == "stop", runner.turn.outcome
   finally:
     shutil.rmtree(tmp)
 
@@ -167,8 +173,8 @@ def exercise_idle_fires_after_worker_teardown():
   """The runner announces end-of-turn teardown with ``idle``: emitted once per
   turn, AFTER the turn's terminal event (error / turn_done) has been dispatched
   and AFTER _on_worker_finished has torn down the worker/thread (is_busy()
-  False) and drained the question queue -- so a GUI slot may synchronously
-  start the next turn from the signal. shutdown() must NOT emit it (teardown
+  False) -- so a GUI slot may synchronously start the next turn from the
+  signal. shutdown() must NOT emit it (teardown
   paths manage their own state)."""
   app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
   init_default_app_font(app)
@@ -195,7 +201,8 @@ def exercise_idle_fires_after_worker_teardown():
 
 def exercise_cancel_when_idle_does_not_poison_next_turn():
   """Clicking Stop after a turn finishes must not cancel an approval a later
-  turn has open on the coordinator -- cancel() no-ops while idle."""
+  turn has open: it is a veto on the turn that finished, and once that turn's
+  outcome has been taken it records nothing there either."""
   app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
   init_default_app_font(app)
   tmp = tempfile.mkdtemp()
@@ -208,29 +215,32 @@ def exercise_cancel_when_idle_does_not_poison_next_turn():
     runner.wait_for_idle(timeout_ms=2000)
     _pump(app)
     assert not runner.is_busy()
-    session.approvals.begin_turn()
+    later = session.new_turn()
+    session.approvals.attach(later)
     fut = session.approvals.open(_req("live"), lambda r: None)
+    assert runner.turn.take_disposition() is runner.turn.outcome
     runner.cancel()                          # idle — must NOT cancel it
     assert not fut.done(), \
       "cancel() while idle must not cancel a pending approval"
+    assert later.state == "running", later.state
+    assert runner.turn.outcome.driver_cancel == "", runner.turn.outcome
   finally:
     shutil.rmtree(tmp)
 
 
 def exercise_idle_click_records_no_remember_and_is_dropped():
-  """A remember='tool' click on a stale card AFTER the turn ended must record
-  NOTHING and reach neither the agent recorder nor the coordinator:
-  runner.submit_approval gates record_approval_remember / agent.submit_approval
-  / coordinator.submit behind is_busy(), so an idle click can't grant a standing
-  session auto-approve for a tool that never ran."""
+  """A remember='tool' click on a runner that has not run a turn must record
+  NOTHING and reach neither the agent recorder nor the coordinator, so it can't
+  grant a standing session auto-approve for a tool that never ran. (A click
+  after a turn ended is the turn's to drop: tst_chat_runner_turn.)"""
   app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
   init_default_app_font(app)
   tmp = tempfile.mkdtemp()
   try:
     from qttbx.widgets.chat.agent.tools import ToolApprovalResponse
-    session, _ = _make_session([], tmp)          # no turn running -> idle
+    session, _ = _make_session([], tmp)          # no turn was ever started
     runner = QtAgentRunner(session)
-    assert not runner.is_busy()
+    assert not runner.is_busy() and runner.turn is None
     recorded, agent_calls, submitted = [], [], []
     session.record_approval_remember = lambda r: recorded.append(r)
     session.agent.submit_approval = lambda r: agent_calls.append(r)
@@ -277,6 +287,7 @@ def exercise_submit_approval_resolves_parked_worker():
       agent=_AskThenDone(), conversation=conv, storage=storage,
       tools=ToolRegistry(log=null_out()),
       policy=ToolPolicy(default="ask"), profile=None, log=null_out())
+    hold_conversation(session=session)
     session.tools.register_builtin(
       ToolSpec(name="echo", description="echo",
                input_schema={"type": "object"}),
@@ -309,7 +320,6 @@ def exercise_submit_question_answer_falls_through_to_session():
   the answers to the session's submit_question_answer. The agent path wins
   when it owns the id; the session path is the fallback the API agents rely
   on."""
-  import queue as _queue
 
   class _AgentWithoutQuestions(Agent):
     """An API-style agent that does NOT override submit_question_answer; it
@@ -335,8 +345,6 @@ def exercise_submit_question_answer_falls_through_to_session():
   class _FakeSession:
     def __init__(self, agent):
       self.agent = agent
-      self.approval_queue = _queue.Queue()
-      self.question_queue = _queue.Queue()
       self.routed = []
     def submit_question_answer(self, request_id, answers):
       self.routed.append((request_id, answers))
@@ -361,64 +369,10 @@ def exercise_submit_question_answer_falls_through_to_session():
   assert sess3.routed == [("session_owned", {"Q": "B"})], sess3.routed
 
 
-def exercise_cancel_flushes_question_queue():
-  """cancel() must push a _Cancelled into the session's question_queue too,
-  so a worker parked on a pending phenix_ask_user_question wakes up."""
-  import threading
-  from qttbx.widgets.chat.agent.tools import _Cancelled
-  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
-  init_default_app_font(app)
-
-  class _BlockingAgent(Agent):
-    name = "blocking-q"
-    model = "blocking-q-1"
-
-    def __init__(self):
-      self.release = threading.Event()
-
-    def stream_turn(self, conversation, tools, cancel):
-      self.release.wait(timeout=5)
-      yield TurnDone(stop_reason="end_turn")
-
-    def resolve_credentials(self, cli_override=None):
-      return "k"
-
-    def credentials_dialog_class(self):
-      return object
-
-  tmp = tempfile.mkdtemp()
-  try:
-    storage = ConversationStorage(project_dir=tmp, log=null_out())
-    conv = Conversation.new(profile_name="t", model="blocking-q-1")
-    agent = _BlockingAgent()
-    session = AgentSession(
-      agent=agent, conversation=conv, storage=storage,
-      tools=ToolRegistry(log=null_out()),
-      policy=ToolPolicy(default="ask"), profile=None, log=null_out())
-    runner = QtAgentRunner(session)
-    runner.start_turn(Message(
-      role="user", timestamp=now(),
-      content=[ContentBlock(type="text", data={"text": "hi"})]))
-    deadline = QtCore.QElapsedTimer()
-    deadline.start()
-    while not runner.is_busy() and deadline.elapsed() < 2000:
-      _pump(app, 20)
-    assert runner.is_busy()
-    runner.cancel()
-    # The cancel must have flushed a sentinel into the question queue.
-    item = session.question_queue.get_nowait()
-    assert isinstance(item, _Cancelled)
-    agent.release.set()
-    runner.wait_for_idle(timeout_ms=5000)
-    _pump(app, 50)
-  finally:
-    shutil.rmtree(tmp)
-
-
 def exercise_stray_approval_after_turn_end_is_dropped():
-  """A response routed through the runner after the worker finished must be
-  dropped by the is_busy gate -- it must never reach the coordinator (spied
-  below), where it could resolve the next turn's first approval."""
+  """A response routed through the runner after the worker finished is handed
+  on and dropped: it answers no request, neither of the turn that is over nor
+  of the next one, whose first approval stays open."""
   from qttbx.widgets.chat.agent.tools import ToolApprovalResponse
   app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
   init_default_app_font(app)
@@ -432,30 +386,30 @@ def exercise_stray_approval_after_turn_end_is_dropped():
     runner.wait_for_idle(timeout_ms=2000)
     _pump(app)
     assert not runner.is_busy()
-    # Route the stray click through the runner so the is_busy drop-gate is
-    # exercised: an idle-time submit must NOT reach the coordinator (where it
-    # could resolve the next turn's first approval). Spying on submit catches a
-    # regression that deletes `and self.is_busy()` from runner.submit_approval.
+    later = session.new_turn()
+    session.approvals.attach(later)
+    fut = session.approvals.open(_req("next"), lambda r: None)
     calls = []
     real_submit = session.approvals.submit
 
     def _spy(r):
-      calls.append(r)
-      return real_submit(r)
+      calls.append(real_submit(r))
+      return calls[-1]
 
     session.approvals.submit = _spy
     runner.submit_approval(ToolApprovalResponse(
       request_id="stray", decision="approve"))
-    assert calls == [], "stray click after turn end must not reach the coordinator"
+    assert calls == [False], calls
+    assert not fut.done() and session.approvals.owns("next"), \
+      "a stray click answered the next turn's approval"
   finally:
     shutil.rmtree(tmp)
 
 
 def exercise_stale_deny_and_stop_does_not_cancel_unrelated_turn():
   """runner.submit_approval sets the turn's cancel token on a deny_and_stop ONLY
-  when the response belongs to the in-flight turn (agent-owned, or the approval
-  the session worker is parked on). A stale card's stop from an abandoned turn
-  must not cancel an unrelated later turn (root fix for the unguarded cancel)."""
+  when the response answers a request of the in-flight turn. A stale card's
+  stop from an abandoned turn must not cancel an unrelated later turn."""
   app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
   init_default_app_font(app)
   tmp = tempfile.mkdtemp()
@@ -463,19 +417,25 @@ def exercise_stale_deny_and_stop_does_not_cancel_unrelated_turn():
     from qttbx.widgets.chat.agent.tools import ToolApprovalResponse
     session, _ = _make_session([], tmp)
     runner = QtAgentRunner(session)
-    # Simulate the worker parked on THIS turn's approval "r_current".
-    # was: session._pending_approval_id = "r_current"
-    session.approvals.begin_turn()
+    # Simulate the worker parked on THIS turn's approval "r_current": the
+    # turn the runner made.
+    runner._turn = session.new_turn()
+    session.approvals.attach(runner._turn)
     session.approvals.open(_req("r_current"), lambda r: None)
-    assert not runner._cancel.is_set()
+    assert not runner.turn.cancel.is_set()
     # A stale deny_and_stop for a DIFFERENT (abandoned) request must NOT cancel.
     runner.submit_approval(ToolApprovalResponse(
       request_id="r_stale", decision="deny_and_stop"))
-    assert not runner._cancel.is_set(), "stale stop must not cancel the turn"
+    assert not runner.turn.cancel.is_set(), \
+      "stale stop must not cancel the turn"
     # The in-flight request's own deny_and_stop DOES cancel.
     runner.submit_approval(ToolApprovalResponse(
       request_id="r_current", decision="deny_and_stop"))
-    assert runner._cancel.is_set(), "the in-flight request's stop must cancel"
+    assert runner.turn.cancel.is_set(), \
+      "the in-flight request's stop must cancel"
+    # No session worker is behind this request, as for a backend that opens its
+    # own approvals: the runner itself has asked the turn for the cancel.
+    assert runner.turn.state == CANCELLING
   finally:
     shutil.rmtree(tmp)
 
@@ -519,6 +479,7 @@ def exercise_shutdown_joins_worker_without_event_loop():
       agent=_CancellableBlockingAgent(), conversation=conv, storage=storage,
       tools=ToolRegistry(log=null_out()),
       policy=ToolPolicy(default="ask"), profile=None, log=null_out())
+    hold_conversation(session=session)
     runner = QtAgentRunner(session)
     runner.start_turn(Message(role="user", timestamp=now(),
       content=[ContentBlock(type="text", data={"text": "hi"})]))
@@ -576,6 +537,7 @@ def _timed_runner(tmp, delay, release=None):
     agent=_TimedAgent(delay, release), conversation=conv, storage=storage,
     tools=ToolRegistry(log=null_out()), policy=ToolPolicy(default="ask"),
     profile=None, log=null_out())
+  hold_conversation(session=session)
   return QtAgentRunner(session), session
 
 
@@ -693,10 +655,8 @@ def exercise_wait_for_idle_does_not_promise_the_next_turn():
     assert runner.wait_for_idle(timeout_ms=5000) is True
     assert idles == [], idles                     # no event was processed
     assert runner.start_turn(_user()) is False    # still tearing down
-    session.question_queue.put("a click that arrived during teardown")
     _pump(app)
     assert idles == [False], idles                # idle, and not busy by then
-    assert session.question_queue.empty()         # drained before idle
     assert runner.start_turn(_user()) is True     # now it is ready
     assert runner.wait_for_idle(timeout_ms=5000) is True
     _pump(app)
@@ -760,7 +720,6 @@ def exercise():
   exercise_idle_click_records_no_remember_and_is_dropped()
   exercise_submit_approval_resolves_parked_worker()
   exercise_submit_question_answer_falls_through_to_session()
-  exercise_cancel_flushes_question_queue()
   exercise_stray_approval_after_turn_end_is_dropped()
   exercise_stale_deny_and_stop_does_not_cancel_unrelated_turn()
   exercise_shutdown_joins_worker_without_event_loop()

@@ -2,9 +2,9 @@
 
 ``CancelToken`` is a thread-safe flag the GUI sets when the user clicks
 Stop. The ``AgentSession`` checks it between events, API calls, and
-tool dispatches. ``TurnCancelled`` is raised when ``_await_approval``
-is woken by a ``_Cancelled`` sentinel pushed into the approval queue
-by the GUI on Stop.
+tool dispatches. ``TurnCancelled`` is raised when a cancel wakes a worker
+that is waiting on the user: for a tool approval, whose future the turn
+cancels, or for an answer to a question.
 """
 
 import threading
@@ -89,9 +89,9 @@ class CancelToken:
   """Thread-safe boolean flag.
 
   Set by the GUI's Stop handler; checked by the worker thread between
-  events and tool dispatches. Setting it does NOT wake a thread parked on
-  a ``queue.Queue`` — that needs the ``_Cancelled`` sentinel push (see
-  ``tools.py``).
+  events and tool dispatches. Setting it does NOT wake a thread that is
+  waiting: ``Turn.request_cancel`` does that, by also cancelling the approvals
+  and questions the turn waits on.
   """
 
   def __init__(self):
@@ -105,8 +105,8 @@ class CancelToken:
 
 
 class TurnCancelled(Exception):
-  """Raised when the approval queue delivers a ``_Cancelled`` sentinel.
+  """Raised when a cancel ends the wait for an approval or an answer.
 
-  Raised by ``AgentSession._await_approval`` and caught in
-  ``_dispatch_and_build_results`` to end the turn cleanly.
+  Raised by ``AgentSession._await_approval`` and ``_await_question_answer``,
+  and caught in ``_dispatch_and_build_results`` to end the turn cleanly.
   """

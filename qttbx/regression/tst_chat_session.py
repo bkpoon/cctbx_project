@@ -7,6 +7,7 @@ from collections import namedtuple
 from pathlib import Path
 
 from libtbx.utils import format_cpu_times, null_out
+from qttbx.regression.chat_test_support import hold_conversation
 from qttbx.widgets.chat.agent.base import (
   Agent, ToolSpec)
 from qttbx.widgets.chat.agent.conversation import (
@@ -18,9 +19,9 @@ from qttbx.widgets.chat.agent.events import (
   TokenUsage as TokenUsageEvent)
 from qttbx.widgets.chat.agent.profile import Profile
 from qttbx.widgets.chat.agent.session import AgentSession
-from qttbx.widgets.chat.agent.storage import ConversationStorage
+from qttbx.widgets.chat.agent.storage import SAVE_WRITTEN
 from qttbx.widgets.chat.agent.tools import (
-  ToolPolicy, ToolRegistry, ToolApprovalResponse, _Cancelled)
+  ToolPolicy, ToolRegistry, ToolApprovalResponse)
 
 
 # ---- shared FakeAgent ------------------------------------------------------
@@ -56,9 +57,9 @@ def _new_test_session(turn_scripts, project_dir=None, max_depth=1, agent=None,
   """Build a session with an in-memory queue and minimal profile."""
   if project_dir is None:
     project_dir = tempfile.mkdtemp()
-  storage = ConversationStorage(Path(project_dir), log=null_out())
   conv = Conversation.new(profile_name="fake", model="fake")
-  storage.save(conv)
+  storage, lease = hold_conversation(conv, project_dir=project_dir)
+  assert storage.save(conv, lease=lease)
   registry = ToolRegistry(log=null_out())
   policy = ToolPolicy(default="allow")
   profile = Profile(name="fake", model="fake",
@@ -75,17 +76,19 @@ def _new_test_session(turn_scripts, project_dir=None, max_depth=1, agent=None,
     clock=clock,
     autosave_interval_s=autosave_interval_s,
     tool_round_note=tool_round_note)
+  if depth == 0:
+    session.lease = lease
+  else:
+    storage.release_lease(lease)       # a child holds no conversation
   return session, project_dir
 
 
 def _answer_surfaced_approvals(session, decision="deny"):
   """Answer each ToolApprovalRequest the session surfaces from a SEPARATE
-  thread, modelling production: the worker thread registers + emits the card and
+  thread, modeling production: the worker thread registers + emits the card and
   then blocks in _await_approval's fut.result() WITHOUT holding the lock, while
-  the GUI thread submits the decision. on_event now runs UNDER the coordinator
-  lock, so a test must never submit inline from it (that re-enters the lock on
-  the worker thread and deadlocks) -- it hands the request to the answering
-  thread instead.
+  the GUI thread submits the decision. on_event runs UNDER the turn's lock, so
+  it only hands the request to the answering thread, as the GUI's does.
 
   Returns (captured, on_event, stop): install on_event as session.on_event,
   inspect captured after the calls, and call stop() to join the thread.
@@ -534,9 +537,9 @@ def exercise_tool_denied_returns_is_error():
 
 
 def exercise_cancel_while_awaiting_approval():
-  """The deadlock-fix path: worker parked on the coordinator future; the
-  runner cancels the turn via cancel_turn(); the worker raises
-  TurnCancelled, the turn ends."""
+  """The worker is parked on an approval and the caller asks the turn for a
+  cancel: the turn's token is set, the worker raises TurnCancelled, the turn
+  ends."""
   session, tmp = _new_test_session([
     [ToolUseRequested(id="t1", name="echo", input={}),
      TurnDone(stop_reason="tool_use")],
@@ -575,12 +578,12 @@ def exercise_cancel_while_awaiting_approval():
     t = threading.Thread(target=_run)
     t.start()
 
-    # Wait until the worker is parked on the approval queue.
+    # Wait until the worker is about to park on the approval.
     assert requested.wait(timeout=5.0), "approval was never requested"
 
-    # GUI side: set cancel + push sentinel (Section 10.4 mechanism).
-    cancel.set()
-    session.approvals.cancel_turn()          # was: approval_queue.put(_Cancelled())
+    # The caller's side.
+    session.turn.request_cancel("stop")
+    assert cancel.is_set(), "the turn has another token than the caller's"
 
     t.join(timeout=5.0)
     assert not t.is_alive(), "worker did not unblock — deadlock"
@@ -668,8 +671,8 @@ def exercise_deny_and_stop_ends_turn():
       risk="write")
     # Deliver Deny+Stop from a separate thread once the card is surfaced -- the
     # production split: the worker blocks in _await_approval's fut.result()
-    # while the GUI thread submits (on_event runs under the coordinator lock, so
-    # answering inline from it would re-enter and deadlock).
+    # and the GUI thread submits. (on_event runs under the turn's reentrant
+    # lock, so an inline answer would work too, but then nothing would wait.)
     _captured, on_event, stop = _answer_surfaced_approvals(
       session, decision="deny_and_stop")
     session.on_event = on_event
@@ -797,7 +800,7 @@ def exercise_observed_results_answer_completed_claude_agent_tools():
     assert roles == ["user", "assistant", "user", "assistant"], roles
     assert kept[-1].role == "assistant", roles
     assert any(m.role == "assistant" for m in kept), [m.role for m in kept]
-    session.storage.save(session.conv)
+    assert session.storage.save(session.conv, lease=session.lease)
     p = session.storage.conv_dir(session.conv.meta.id) / "messages.json"
     with open(p, encoding="utf-8") as fh:
       reloaded = json.load(fh)["messages"]
@@ -896,20 +899,58 @@ def exercise_observed_content_blocks_normalizes_shapes():
 
 
 # ---- phenix_ask_user_question (API-backend ask-user parity) --------------
-# Mirrors the approval-queue parking pattern: the builtin handler emits an
-# AskUserQuestionRequested and parks the worker on question_queue until the
-# GUI delivers the answers via submit_question_answer (or a _Cancelled
-# sentinel on cancel).
+# The builtin handler asks through the session's turn: the turn delivers an
+# AskUserQuestionRequested and holds the worker until submit_question_answer
+# answers it or the turn is cancelled. Cancels that race the question, and
+# answers that come late, are in tst_chat_session_turn.
 
 
-def exercise_await_question_answer_returns_preseeded_answers():
+def _on_question(session, respond):
+  """Call ``respond(event)`` as each question is delivered, and return the
+  list of the events delivered."""
+  events = []
+
+  def on_event(ev):
+    events.append(ev)
+    if isinstance(ev, AskUserQuestionRequested):
+      respond(ev)
+
+  session.on_event = on_event
+  return events
+
+
+def _on_a_daemon(fn):
+  """Call ``fn()`` on a daemon thread and hand back what it returned or
+  raised, so that a wait nobody ends fails the test and does not hang it."""
+  returned, raised = [], []
+
+  def run():
+    try:
+      returned.append(fn())
+    except Exception as exc:
+      raised.append(exc)
+
+  worker = threading.Thread(target=run, daemon=True)
+  worker.start()
+  worker.join(10)
+  assert not worker.is_alive(), "the wait was never ended"
+  if raised:
+    raise raised[0]
+  return returned[0]
+
+
+def exercise_await_question_answer_returns_the_submitted_answers():
   """_await_question_answer emits the request and returns the answers the
-  GUI delivered (here pre-seeded so the call doesn't actually block)."""
+  GUI delivered."""
   session, tmp = _new_test_session([[TurnDone(stop_reason="end_turn")]])
   try:
-    events = []
-    session.on_event = lambda ev: events.append(ev)
-    session.question_queue.put({"Q": "A"})
+
+    def respond(ev):
+      # Raised here, before the wait begins, a failure cannot hang the test.
+      assert session.submit_question_answer(ev.request_id, {"Q": "A"}) is True
+
+    events = _on_question(session, respond)
+    session.turn = session.new_turn()   # these run inside a turn
     answers = session._await_question_answer(
       "q1", [{"question": "Q", "options": [{"label": "A"}, {"label": "B"}]}])
     assert answers == {"Q": "A"}, answers
@@ -917,41 +958,52 @@ def exercise_await_question_answer_returns_preseeded_answers():
     assert len(asks) == 1, events
     assert asks[0].request_id == "q1", asks[0].request_id
     assert asks[0].questions[0]["question"] == "Q"
-    # The in-flight id is cleared once the answer arrives.
-    assert session._pending_question_id is None
+    # Nothing is pending once the answer has arrived.
+    assert not session.turn.owns_interaction("q1")
   finally:
     shutil.rmtree(tmp)
 
 
 def exercise_await_question_answer_cancel_raises_turn_cancelled():
-  """A _Cancelled sentinel in the question queue raises TurnCancelled and
-  clears the in-flight id (the finally block runs)."""
+  """A cancel of the turn ends the wait with TurnCancelled, and the question
+  is no longer pending."""
   session, tmp = _new_test_session([[TurnDone(stop_reason="end_turn")]])
   try:
-    session.question_queue.put(_Cancelled())
+    pending = []
+
+    def respond(ev):
+      pending.append(session.turn.owns_interaction("q1"))
+      session.turn.request_cancel("stop")
+      pending.append(session.turn.owns_interaction("q1"))
+
+    _on_question(session, respond)
+    session.turn = session.new_turn()   # these run inside a turn
     raised = False
     try:
-      session._await_question_answer("q1", [])
+      _on_a_daemon(lambda: session._await_question_answer("q1", []))
     except TurnCancelled:
       raised = True
-    assert raised, "TurnCancelled was not raised on a _Cancelled sentinel"
-    assert session._pending_question_id is None
+    assert raised, "TurnCancelled was not raised on a cancel"
+    assert pending == [True, False], "still pending after the cancel"
+    assert session.submit_question_answer("q1", {"Q": "A"}) is False
   finally:
     shutil.rmtree(tmp)
 
 
 def exercise_submit_question_answer_routes_only_matching_id():
-  """submit_question_answer accepts an answer only for the in-flight id and
-  puts it on the queue; a non-matching id is rejected without queuing."""
+  """submit_question_answer accepts an answer only for the pending id; one
+  for another id is refused and changes nothing."""
   session, tmp = _new_test_session([[TurnDone(stop_reason="end_turn")]])
   try:
-    session._pending_question_id = "q1"
     ans = {"Q": ["A", "B"]}
-    assert session.submit_question_answer("q1", ans) is True
-    assert session.question_queue.get_nowait() == ans
-    # Wrong id -> rejected, nothing queued.
-    assert session.submit_question_answer("other", ans) is False
-    assert session.question_queue.empty()
+
+    def respond(ev):
+      assert session.submit_question_answer("other", {"Q": "no"}) is False
+      assert session.submit_question_answer("q1", ans) is True
+
+    _on_question(session, respond)
+    session.turn = session.new_turn()   # these run inside a turn
+    assert session._await_question_answer("q1", []) == ans
   finally:
     shutil.rmtree(tmp)
 
@@ -975,12 +1027,14 @@ def exercise_ask_user_question_tool_loop_round_trips_answers():
   ])
   try:
     register_ask_user_question(session.tools)
-    # Deliver the answers up front so the parked get() returns immediately.
-    session.question_queue.put({"Pick one": "X"})
+    accepted = []
+    _on_question(session, lambda ev: accepted.append(
+      session.submit_question_answer(ev.request_id, {"Pick one": "X"})))
     cancel = CancelToken()
     user_msg = Message(role="user", content=[
       ContentBlock(type="text", data={"text": "hi"})], timestamp=now())
-    final = session.run_turn(user_msg, cancel)
+    final = _on_a_daemon(lambda: session.run_turn(user_msg, cancel))
+    assert accepted == [True], accepted
     assert final.stop_reason == "end_turn"
     tr_msg = session.conv.messages[2]
     assert tr_msg.content[0].type == "tool_result"
@@ -995,53 +1049,11 @@ def exercise_ask_user_question_tool_loop_round_trips_answers():
     shutil.rmtree(tmp)
 
 
-def exercise_run_turn_drains_stale_cancelled_from_question_queue():
-  """A _Cancelled left in question_queue by a previous turn's cancel must
-  be drained at run_turn start, so the next turn's first question isn't
-  aborted by the stale sentinel."""
-  from qttbx.widgets.chat.agent.tools import register_ask_user_question
-  session, tmp = _new_test_session([
-    [ToolUseRequested(
-      id="t1", name="phenix_ask_user_question",
-      input={"questions": [
-        {"question": "Q", "options": [{"label": "A"}, {"label": "B"}]}]}),
-     TurnDone(stop_reason="tool_use")],
-    [TextDelta(text="ok"), TurnDone(stop_reason="end_turn")],
-  ])
-  try:
-    register_ask_user_question(session.tools)
-    # Stale sentinel from a previous turn's cancel.
-    session.question_queue.put(_Cancelled())
-    # Real answer for this turn's question.
-    cancel = CancelToken()
-    user_msg = Message(role="user", content=[
-      ContentBlock(type="text", data={"text": "hi"})], timestamp=now())
-
-    # Pre-seed the real answer only AFTER run_turn has drained the stale
-    # sentinel. Because the answer is delivered before the question is
-    # asked, we instead deliver it via on_event when the ask is surfaced.
-    def _on_event(ev):
-      if isinstance(ev, AskUserQuestionRequested):
-        session.question_queue.put({"Q": "A"})
-    session.on_event = _on_event
-
-    final = session.run_turn(user_msg, cancel)
-    assert final.stop_reason == "end_turn", final.stop_reason
-    tr_msg = session.conv.messages[2]
-    # If the stale sentinel had NOT been drained, the handler would have
-    # raised TurnCancelled and is_error would be True.
-    assert tr_msg.content[0].data["is_error"] is False
-    text = tr_msg.content[0].data["content"][0].data["text"]
-    assert "Q" in text and "A" in text, text
-  finally:
-    shutil.rmtree(tmp)
-
-
 # ---- MCP result conversion -----------------------------------------------
 # AgentSession._to_canonical_content_blocks is the seam between
 # McpToolResult (the MCP client's typed payload) and ContentBlock (the
 # chat's canonical wire shape). Tests live here because the conversion
-# behaviour is owned by the session, not the MCP client.
+# behavior is owned by the session, not the MCP client.
 
 
 def _new_session_for_mcp(tmp):
@@ -1141,7 +1153,7 @@ def exercise_mcp_tool_error_result_propagates_is_error():
   """A dispatched MCP tool whose handler returns an McpToolResult flagged
   is_error=True must yield a tool_result block with is_error=True. The
   failure must reach the model + UI as an error rather than being reported
-  as a success (the session must honour the handler result's is_error
+  as a success (the session must honor the handler result's is_error
   instead of hardcoding False)."""
   from qttbx.widgets.chat.agent.mcp_client import McpToolItem, McpToolResult
   session, tmp = _new_test_session([
@@ -1175,7 +1187,7 @@ def exercise_mcp_tool_error_result_propagates_is_error():
 
 
 def exercise_mcp_tool_success_result_keeps_is_error_false():
-  """The is_error-honouring change must not flip a successful MCP tool to
+  """The is_error-honoring change must not flip a successful MCP tool to
   error: an McpToolResult with is_error=False yields a tool_result block
   with is_error=False."""
   from qttbx.widgets.chat.agent.mcp_client import McpToolItem, McpToolResult
@@ -1240,52 +1252,76 @@ class _TimedFakeAgent(FakeAgent):
       yield ev
 
 
-# One recorded storage.save call: message count, trailing-assistant text length,
-# the reindex flag it was called with, and whether the persisted snapshot ends
-# in an assistant tool_use with no following tool_result (the un-resumable state
-# a mid-turn crash must never leave on disk).
-_Save = namedtuple("_Save", ["nmsgs", "text_len", "reindex", "orphan_tail"])
+# One recorded mid-turn save: the message count and the trailing-assistant text
+# length of the snapshot, the reindex flag, the status storage returned, and
+# the messages that were on disk right after it (None if it wrote nothing).
+_Save = namedtuple("_Save", ["nmsgs", "text_len", "reindex", "status",
+                             "ondisk"])
 
 
-def _ondisk_ends_in_unanswered_tool_use(storage, conv_id):
-  """True if the PERSISTED messages.json ends in an assistant tool_use with no
-  following tool_result -- the un-resumable state no writer may freeze on disk.
+def _ondisk_messages(storage, conv_id):
+  """The messages of the PERSISTED messages.json, each as its role and its
+  blocks, and each block as its type and its text or the id of its tool call.
 
-  Reads what was actually written (after storage.save's centralized trim), so a
-  test proves the real on-disk invariant regardless of which writer produced the
-  snapshot or where the trim lives. Defined independently of the production
-  helper so the test checks behavior, not the implementation."""
+  Read from the file itself, so a test proves what a crash would leave,
+  regardless of where storage trims a snapshot."""
   p = storage.conv_dir(conv_id) / "messages.json"
-  if not p.exists():
-    return False
   with open(p, encoding="utf-8") as fh:
-    msgs = json.load(fh).get("messages", [])
-  return bool(msgs) and msgs[-1].get("role") == "assistant" \
-      and any(b.get("type") == "tool_use" for b in msgs[-1].get("content", []))
+    msgs = json.load(fh)["messages"]
+  return [(m["role"], [
+    (b["type"], b["data"].get("text") or b["data"].get("tool_use_id")
+     or b["data"].get("id")) for b in m["content"]]) for m in msgs]
 
 
 def _install_save_recorder(session):
-  """Record a _Save per storage.save call: message-count and trailing text
-  length of the ARG, the reindex flag, and whether the PERSISTED messages.json
-  ends in an unanswered tool_use (the crash-safety invariant, checked on disk)."""
+  """Record a _Save per MID-TURN save. The turn's final commit, made once the
+  turn is closed, is not a mid-turn save and is not recorded.
+
+  A save that storage refuses is recorded too, and costs the turn nothing, so
+  an exercise has to look: ``_check_written`` does."""
   saves = []
   storage = session.storage
-  real_save = storage.save
-  def _rec(conv, reindex=True):
+  real_save = storage.save_snapshot
+  def _rec(conv, reindex=True, snapshot=None, lease=None):
     text = ""
     if conv.messages:
       for b in conv.messages[-1].content:
         if b.type == "text":
           text += b.data.get("text", "")
-    result = real_save(conv, reindex=reindex)
-    saves.append(_Save(
-      nmsgs=len(conv.messages),
-      text_len=len(text),
-      reindex=reindex,
-      orphan_tail=_ondisk_ends_in_unanswered_tool_use(storage, conv.meta.id)))
+    result = real_save(conv, reindex=reindex, snapshot=snapshot, lease=lease)
+    if session.turn.state in ("running", "cancelling"):
+      saves.append(_Save(
+        nmsgs=len(conv.messages),
+        text_len=len(text),
+        reindex=reindex,
+        status=result,
+        ondisk=(_ondisk_messages(storage, conv.meta.id)
+                if result == SAVE_WRITTEN else None)))
     return result
-  session.storage.save = _rec
+  session.storage.save_snapshot = _rec
   return saves
+
+
+def _said(role, text):
+  return role, [("text", text)]
+
+
+def _called(tool_use_id, *before):
+  """An assistant message that ends in a tool call."""
+  return "assistant", [("text", t) for t in before] + [("tool_use", tool_use_id)]
+
+
+def _answered(tool_use_id):
+  return "user", [("tool_result", tool_use_id)]
+
+
+def _check_written(saves, expected):
+  """Every recorded save reached the disk without a rebuild of the index, and
+  left there what ``expected`` says: one list of messages for each save."""
+  assert [s.status for s in saves] == [SAVE_WRITTEN] * len(expected), saves
+  for save, messages in zip(saves, expected):
+    assert save.ondisk == messages, (save.ondisk, messages)
+  assert all(s.reindex is False for s in saves), saves
 
 
 def _run_text_turn(session, script_text="hi"):
@@ -1316,8 +1352,9 @@ def exercise_autosave_throttled_during_stream():
       text_lens                                    # incremental capture
     # Each snapshot carries the user message + the in-progress assistant msg.
     assert all(s.nmsgs == 2 for s in saves), saves
-    # Mid-turn autosaves must skip the O(N) reindex (session passes reindex=False).
-    assert all(s.reindex is False for s in saves), saves
+    # Each reached the disk, so a kill loses only what came after the last one.
+    _check_written(saves, [
+      [_said("user", "hi"), _said("assistant", "x" * n)] for n in (3, 6, 9)])
   finally:
     shutil.rmtree(tmp)
 
@@ -1334,16 +1371,16 @@ def exercise_autosave_bursts_collapse_to_one_save():
   try:
     saves = _install_save_recorder(session)
     _run_text_turn(session)
-    assert len(saves) == 1, saves
+    _check_written(saves, [[_said("user", "hi"), _said("assistant", "xxx")]])
   finally:
     shutil.rmtree(tmp)
 
 
 def exercise_autosave_not_fired_on_turndone():
   """The terminal TurnDone must never autosave, even when the throttle has
-  elapsed -- doing so would race the GUI's turn-end save (GIL-releasing I/O
-  between the queued emit and conv.append). A content event at the same time
-  DOES save, proving it's the gating (not the throttle) that suppresses it."""
+  elapsed: it adds nothing to the reply, which the turn's final commit is
+  about to save whole. A content event at the same time DOES save, proving
+  it's the gating (not the throttle) that suppresses it."""
   # Gated case: only the TurnDone crosses the interval.
   clock = _ManualClock()
   script = [[TextDelta(text="x"), TurnDone(stop_reason="end_turn")]]
@@ -1365,7 +1402,8 @@ def exercise_autosave_not_fired_on_turndone():
   try:
     saves = _install_save_recorder(session)
     _run_text_turn(session)
-    assert len(saves) == 1, saves                  # content event saved
+    # The content event saved.
+    _check_written(saves, [[_said("user", "hi"), _said("assistant", "x")]])
   finally:
     shutil.rmtree(tmp)
 
@@ -1392,8 +1430,8 @@ def exercise_autosave_noop_without_storage():
   save. Capturing the log guards the `storage is None` early-return -- without
   it, _maybe_autosave would call None.save, whose AttributeError the broad except
   swallows and logs as 'mid-turn autosave failed', so a removed guard would
-  otherwise ship undetected. The script emits no ImageEmitted (that would fault
-  _accumulate.store_attachment on a None storage, independent of autosave)."""
+  otherwise ship undetected. The script emits no ImageEmitted (storing its
+  bytes would fault on a None storage, independent of autosave)."""
   clock = _ManualClock()
   script = [[TextDelta(text="x"), TurnDone(stop_reason="end_turn")]]
   agent = _TimedFakeAgent(script, clock, deltas=[6.0, 0.0])
@@ -1626,10 +1664,12 @@ def exercise_autosave_over_tool_use_turn_is_crash_safe():
     _register_echo(session)
     saves = _install_save_recorder(session)
     _run_text_turn(session)
-    assert saves, "expected at least one mid-turn autosave"
-    # No persisted snapshot may end in an unanswered tool_use.
-    assert not any(s.orphan_tail for s in saves), \
-      [(s.nmsgs, s.orphan_tail) for s in saves]
+    # The first save left out the reply that ended in the unanswered tool_use;
+    # the round's checkpoint and the next autosave have it with its answer.
+    answered = [_said("user", "hi"), _called("t1", "calling"), _answered("t1")]
+    assert [s.nmsgs for s in saves] == [2, 3, 4], saves
+    _check_written(saves, [
+      answered[:1], answered, answered + [_said("assistant", "done")]])
   finally:
     shutil.rmtree(tmp)
 
@@ -1650,7 +1690,7 @@ def exercise_autosave_throttle_measured_from_turn_start():
   try:
     saves = _install_save_recorder(session)
     _run_text_turn(session)
-    assert len(saves) == 1, [s.nmsgs for s in saves]
+    _check_written(saves, [[_said("user", "hi"), _said("assistant", "xy")]])
   finally:
     shutil.rmtree(tmp)
 
@@ -1660,8 +1700,8 @@ def exercise_checkpoint_fires_immediately_after_tool_result():
   throttle): with a clock that never advances, the old throttled call could
   never fire, so the recorded nmsgs==3 save (user, assistant tool_use,
   tool_result) proves the unthrottled _checkpoint_iteration replaced it.
-  reindex=False keeps the index rescan off the hot loop, and the persisted
-  snapshot must not end in an unanswered tool_use (the crash-safety invariant
+  reindex=False keeps the index rescan off the hot loop, and what is read
+  back from disk has the tool_use with its answer (the crash-safety invariant
   that absorbs the old window-level orphan-tool_use save test)."""
   clock = _ManualClock()
   script = [
@@ -1678,10 +1718,9 @@ def exercise_checkpoint_fires_immediately_after_tool_result():
     _register_echo(session)
     saves = _install_save_recorder(session)
     _run_text_turn(session)
-    hits = [s for s in saves if s.nmsgs == 3]
-    assert hits, [(s.nmsgs, s.reindex) for s in saves]
-    assert all(s.reindex is False for s in hits), hits
-    assert all(not s.orphan_tail for s in saves), saves
+    assert [s.nmsgs for s in saves] == [3], saves
+    _check_written(saves, [
+      [_said("user", "hi"), _called("t1", "calling"), _answered("t1")]])
   finally:
     shutil.rmtree(tmp)
 
@@ -1708,8 +1747,8 @@ def exercise_checkpoint_floor_coalesces_rapid_iterations():
     _register_echo(session)
     saves = _install_save_recorder(session)
     _run_text_turn(session)
-    assert len(saves) == 1, [(s.nmsgs, s.reindex) for s in saves]
-    assert saves[0].nmsgs == 3, saves
+    _check_written(saves, [
+      [_said("user", "hi"), _called("t1"), _answered("t1")]])
   finally:
     shutil.rmtree(tmp)
 
@@ -1739,13 +1778,13 @@ def exercise_checkpoint_floor_resets_per_turn():
     _register_echo(session)
     saves = _install_save_recorder(session)
     _run_text_turn(session, "one")
-    first_turn_saves = len(saves)
-    assert first_turn_saves >= 1, [(s.nmsgs, s.reindex) for s in saves]
+    first = [_said("user", "one"), _called("t1"), _answered("t1")]
+    _check_written(saves, [first])
     _run_text_turn(session, "two")
-    assert len(saves) > first_turn_saves, \
-      ("turn 2's first iteration was floor-skipped",
-       [(s.nmsgs, s.reindex) for s in saves])
-    assert all(not s.orphan_tail for s in saves), saves
+    assert len(saves) == 2, ("turn 2's first iteration was floor-skipped", saves)
+    _check_written(saves, [first, first + [
+      _said("assistant", "done"), _said("user", "two"), _called("t2"),
+      _answered("t2")]])
   finally:
     shutil.rmtree(tmp)
 
@@ -1775,10 +1814,11 @@ def exercise_claude_agent_iterations_commit_as_alternating_pairs():
     assert [b.data["tool_use_id"] for b in results.content] == ["t1"]
     assert final.stop_reason == "end_turn", final.stop_reason
     assert final.content[0].data["text"] == "It finished."
-    # The pair reached disk DURING the turn (run_turn itself never saves at
-    # turn end, so any recorded save proves the mid-turn checkpoint).
-    assert any(s.nmsgs == 3 and s.reindex is False and not s.orphan_tail
-               for s in saves), [(s.nmsgs, s.reindex) for s in saves]
+    # The pair reached disk DURING the turn (the final commit is not recorded,
+    # so the recorded save is the mid-turn checkpoint).
+    _check_written(saves, [
+      [_said("user", "status?"), _called("t1", "Checking. "),
+       _answered("t1")]])
   finally:
     shutil.rmtree(tmp)
 
@@ -1911,11 +1951,13 @@ def exercise_session_propagates_allow_remember():
       ToolSpec(name="normaltool", description="", input_schema={}),
       handler=lambda *a, **k: "", risk="write")
     session.policy = ToolPolicy(default="ask")
-    # Answer each surfaced request from a separate thread (on_event runs under
-    # the coordinator lock; inline submit would re-enter and deadlock). We only
-    # care about the ToolApprovalRequests surfaced, not the answers.
+    # Answer each surfaced request from a separate thread, as the GUI does, so
+    # that the worker really waits. We only care about the
+    # ToolApprovalRequests surfaced, not the answers.
     captured, on_event, stop = _answer_surfaced_approvals(session)
     session.on_event = on_event
+    session.turn = session.new_turn()   # these run inside a turn
+    session.approvals.attach(session.turn)
     session._resolve_and_approve(
       ToolUseRequested(id="t1", name="keepme", input={}), batch_id=None)
     session._resolve_and_approve(
@@ -1944,10 +1986,12 @@ def exercise_session_destructive_always_cards():
       handler=lambda *a, **k: "", risk="read")
     session.policy = ToolPolicy(default="allow")     # permissive
     # Destructive: forced to a card despite default='allow'. Answer surfaced
-    # requests from a separate thread (on_event runs under the coordinator lock;
-    # inline submit would re-enter and deadlock).
+    # requests from a separate thread, as the GUI does, so that the worker
+    # really waits.
     captured, on_event, stop = _answer_surfaced_approvals(session)
     session.on_event = on_event
+    session.turn = session.new_turn()   # these run inside a turn
+    session.approvals.attach(session.turn)
     d = session._resolve_and_approve(
       ToolUseRequested(id="t1", name="killtool", input={}), batch_id=None)
     reqs = [e for e in captured if isinstance(e, ToolApprovalRequest)]
@@ -1976,12 +2020,11 @@ def exercise_session_destructive_always_cards():
 
 def exercise_cancel_landing_before_open_does_not_wedge():
   """A Stop landing after the dispatch cancel-check but before _await_approval
-  opens its future must not park the worker forever. The runner sets the cancel
-  token and then approvals.cancel_turn(), which CLOSES the coordinator; the
-  subsequent open() returns a pre-cancelled future without registering or
-  emitting, so _await_approval's fut.result() wakes cancelled and raises
-  TurnCancelled instead of blocking. (The closed flag superseded the earlier
-  post-open token re-check: cancel and open are now serialized under one lock.)"""
+  opens its future must not park the worker forever. The turn is cancelling by
+  then, so open() returns a pre-cancelled future without registering or
+  emitting, and _await_approval's fut.result() wakes cancelled and raises
+  TurnCancelled instead of blocking. (Cancel and open are serialized under the
+  turn's lock.)"""
   import threading
   from qttbx.widgets.chat.agent.tools import ToolApprovalRequest
   session, tmp = _new_test_session([
@@ -1995,12 +2038,12 @@ def exercise_cancel_landing_before_open_does_not_wedge():
                input_schema={"type": "object"}),
       handler=lambda **kw: "x", risk="write")
     cancel = CancelToken()
-    session.cancel = cancel                       # run_turn sets this per turn
-    session.approvals.begin_turn()
-    # Simulate a Stop landing before open(): the runner sets the token, then
-    # cancel_turn() runs on the (still-empty) registry.
-    cancel.set()
-    session.approvals.cancel_turn()
+    session.cancel = cancel                       # run_turn sets these per turn
+    session.turn = session.new_turn(cancel)
+    session.approvals.attach(session.turn)
+    # A Stop landing before open(): nothing is pending on the turn yet.
+    session.turn.request_cancel("stop")
+    assert cancel.is_set()
     req = ToolApprovalRequest(
       request_id="r1", tool_name="echo", tool_source="builtin",
       input={}, risk="write", batch_id=None, allow_remember=True)
@@ -2019,14 +2062,14 @@ def exercise_cancel_landing_before_open_does_not_wedge():
       "worker wedged: _await_approval blocked on a future a Stop already passed"
     assert box == ["cancelled"], box
     assert not session.approvals.owns("r1"), \
-      "open() on the closed coordinator must not register the future"
+      "open() on a cancelled turn must not register the future"
   finally:
     shutil.rmtree(tmp)
 
 
 def exercise_run_turn_cancels_pending_approval_on_exit():
   """A turn that ends with an approval still open (subprocess-death style) must
-  leave the coordinator registry empty -- run_turn cancel_turn()s in a finally,
+  leave nothing pending -- the turn's close cancels what is still open on it,
   so owns() is False when idle and no pending task is destroyed at exit."""
   from qttbx.widgets.chat.agent.tools import ToolApprovalRequest
   session, tmp = _new_test_session([])
@@ -2064,10 +2107,12 @@ def exercise_run_turn_cancels_pending_approval_on_exit():
 
 def exercise_api_remember_recorded_before_resolve_survives_cancel():
   """The API-backend remember='tool' persistence runs in record_approval_remember
-  (GUI thread, before the coordinator resolves) via the request->tool map, so a
-  click racing a cancel still records 'always allow' -- parity with claude_agent
+  (GUI thread, before the coordinator resolves) via the tool name kept with the
+  request, so a click racing a cancel still records 'always allow' -- parity
+  with claude_agent
   (whose recording lives in submit_approval, likewise pre-resolve)."""
-  from qttbx.widgets.chat.agent.tools import ToolApprovalResponse
+  from qttbx.widgets.chat.agent.tools import (
+    ToolApprovalRequest, ToolApprovalResponse)
   session, tmp = _new_test_session([])
   try:
     session.policy = ToolPolicy(default="ask")
@@ -2075,8 +2120,14 @@ def exercise_api_remember_recorded_before_resolve_survives_cancel():
       ToolSpec(name="echo", description="echo",
                input_schema={"type": "object"}),
       handler=lambda **kw: "x", risk="write")
-    # Simulate _resolve_and_approve having surfaced request r1 for tool 'echo'.
-    session._pending_approval_calls = {"r1": "echo"}
+    # Request r1 for tool 'echo' was surfaced, and then the turn was cancelled.
+    turn = session.new_turn()
+    session.approvals.attach(turn)
+    session.approvals.open(ToolApprovalRequest(
+      request_id="r1", tool_name="echo", tool_source="builtin",
+      input={}, risk="write", batch_id=None, allow_remember=True),
+      lambda ev: None, tool_name="echo")
+    turn.request_cancel("stop")
     assert session.policy.resolve("echo") == "ask"          # not yet remembered
     session.record_approval_remember(ToolApprovalResponse(
       request_id="r1", decision="approve", remember="tool"))
@@ -2241,11 +2292,10 @@ def exercise():
   exercise_partial_observed_answers_mix_real_and_cancelled()
   exercise_observed_error_result_preserves_is_error()
   exercise_observed_content_blocks_normalizes_shapes()
-  exercise_await_question_answer_returns_preseeded_answers()
+  exercise_await_question_answer_returns_the_submitted_answers()
   exercise_await_question_answer_cancel_raises_turn_cancelled()
   exercise_submit_question_answer_routes_only_matching_id()
   exercise_ask_user_question_tool_loop_round_trips_answers()
-  exercise_run_turn_drains_stale_cancelled_from_question_queue()
   exercise_mcp_text_item_round_trips()
   exercise_mcp_image_item_uses_sha256_directly()
   exercise_mcp_resource_item_renders_as_text()

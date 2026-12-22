@@ -18,6 +18,7 @@ from libtbx.utils import Sorry, format_cpu_times, null_out
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from qttbx.regression.chat_test_support import hold_conversation
 from qttbx.widgets.chat.agent.base import ToolSpec
 from qttbx.widgets.chat.agent.conversation import (
   Conversation, ContentBlock, Message, TokenUsage, now)
@@ -32,7 +33,6 @@ from qttbx.widgets.chat.agent.events import (
   TokenUsage as TokenUsageEvent, TurnDone)
 from qttbx.widgets.chat.agent.profile import Profile
 from qttbx.widgets.chat.agent.session import AgentSession
-from qttbx.widgets.chat.agent.storage import ConversationStorage
 from qttbx.widgets.chat.agent.subagent import (
   RUN_SUBAGENT_DESCRIPTION, register_run_subagent, run_child)
 from qttbx.widgets.chat.agent.tools import ToolPolicy, ToolRegistry
@@ -47,17 +47,20 @@ _DEADLINE_S = 20.0
 
 
 def _parent(project_dir, **profile_kwargs):
-  """Build a depth-0 parent session with a real storage."""
-  storage = ConversationStorage(Path(project_dir), log=null_out())
+  """Build a depth-0 parent session that holds its conversation in a real
+  storage."""
   conv = Conversation.new(profile_name="parent", model="parent-model")
-  storage.save(conv)
+  storage, lease = hold_conversation(conv, project_dir=project_dir)
+  assert storage.save(conv, lease=lease)
   kwargs = dict(subagents_max_depth=1)
   kwargs.update(profile_kwargs)
-  return AgentSession(
+  session = AgentSession(
     agent=FakeAgent([]), conversation=conv, storage=storage,
     tools=ToolRegistry(log=null_out()), policy=ToolPolicy(default="allow"),
     profile=Profile(name="parent", model="parent-model", **kwargs),
-    depth=0, log=null_out()), storage
+    depth=0, log=null_out())
+  session.lease = lease
+  return session, storage
 
 
 class _CancellingAgent(FakeAgent):
