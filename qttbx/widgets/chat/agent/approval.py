@@ -1,123 +1,135 @@
-"""Shared, cancel-safe tool-approval bookkeeping.
+"""Where a tool approval is asked for and answered.
 
-One ``ApprovalCoordinator`` is the single owner of the pending-approval
-registry: it drops every pending request at each turn boundary
-(``begin_turn`` / ``cancel_turn``), so a stale response from an abandoned turn
-is no longer in the registry and ``submit`` rejects it, and it wakes waiters on
-cancel. Both
-``AgentSession`` (the API backends, which block a worker thread on
-``future.result()``) and ``ClaudeAgent`` (the SDK backend, whose async
-``_on_can_use_tool`` does ``await asyncio.wrap_future(future)``) delegate to it,
-so neither carries its own copy of the invariant that a cancelled turn must not
-wedge the next turn's approvals. Callers supply only how to *emit* a request to
-the UI; the coordinator owns everything cancel-sensitive.
+One ``ApprovalCoordinator`` stands between the user interface and whoever
+needs an approval: ``AgentSession`` (the API backends, which block a worker
+thread on ``future.result()``) and ``ClaudeAgent`` (the SDK backend, whose
+async ``_on_can_use_tool`` does ``await asyncio.wrap_future(future)``). It
+keeps no request itself. Each one is filed under the ``Turn`` attached at the
+time (``turn.Turn.open_interaction``), and an answer is looked up there, so a
+cancel or the end of that turn wakes whoever waits, and an answer to a turn
+that is over is dropped. Callers supply only how to *emit* a request to the
+UI.
 
-Pure sync primitive: no Qt, no I/O. ``concurrent.futures.Future`` serves both a
-blocking ``.result()`` (worker thread) and ``asyncio.wrap_future`` (event loop).
+No Qt, no I/O. ``concurrent.futures.Future`` serves both a blocking
+``.result()`` (worker thread) and ``asyncio.wrap_future`` (event loop).
 """
 
 import concurrent.futures
-import threading
 
 
 class ApprovalCoordinator:
-  """Cancel-safe registry of in-flight tool approvals, keyed by request id.
+  """Routes tool approvals to the turn that is attached.
 
-  ``begin_turn`` / ``cancel_turn`` abandon (cancel + drop) every pending
-  request, so a request from an abandoned turn is no longer in the registry
-  and a late response for it is dropped by ``submit``. ``cancel_turn`` also
-  CLOSES the coordinator (level-triggered; the next ``begin_turn`` reopens it):
-  an ``open`` that races a Stop is judged against the closed flag under the SAME
-  lock that ``cancel_turn`` sets it, so it registers nothing and surfaces no
-  card. Cancellation state and register+emit no longer live under different
-  locks -- that retires the cancel-vs-open race class (and no epoch counter is
-  needed).
+  A session attaches each turn it runs. A turn is ended by whoever made it,
+  and never from here. Until the first ``attach`` there is nowhere to file a
+  request, and the coordinator answers as it does on a turn that is over: a
+  new request is refused, and none is known.
   """
 
   def __init__(self):
-    self._pending = {}                 # request_id -> Future
-    self._closed = False               # True between cancel_turn and begin_turn
-    self._lock = threading.Lock()
+    self._turn = None                    # until the first attach
 
-  def begin_turn(self):
-    """Start a turn: REOPEN the coordinator and abandon anything a previous
-    (cancelled) turn left pending, waking its waiter with CancelledError.
-    Usually a no-op on the registry (a completed/cancelled turn already emptied
-    it); always clears the closed flag."""
-    self._abandon_pending(closed=False)
+  def attach(self, turn):
+    """File requests under ``turn`` from now on.
 
-  def open(self, req, emit):
+    Requests of the turn attached before stay with that turn, which wakes
+    their waiters when it is cancelled or closed.
+
+    Parameters
+    ----------
+    turn : Turn
+    """
+    self._turn = turn
+
+  def open(self, req, emit, tool_name=None):
     """Register ``req``, surface it via ``emit``, and return the future the
     caller waits on in its own idiom.
+
+    Both are one step under the turn's lock, so a cancel cannot fall between
+    them and leave a card that nothing disables. ``emit`` must therefore not
+    block (the session queues a Qt signal, claude_agent puts on a queue).
 
     Parameters
     ----------
     req : ToolApprovalRequest
-        The request to surface; ``req.request_id`` keys the registry.
+        The request to surface; ``req.request_id`` identifies it.
     emit : callable
         ``emit(req)`` pushes the request toward the UI (the session passes its
-        ``on_event``; claude_agent passes its per-turn event queue's ``put``).
+        turn's ``emit``; claude_agent passes its per-turn event queue's
+        ``put``).
+    tool_name : str, optional
+        What ``tool_name_of`` is to answer for this request. Not given by a
+        backend that records its remembered choices itself.
 
     Returns
     -------
     concurrent.futures.Future
-        Resolves to a ``ToolApprovalResponse`` on ``submit``; is cancelled on
-        ``cancel_turn`` / the next ``begin_turn``. If the coordinator is closed
-        (a Stop already cancelled this turn), returns a pre-cancelled future and
-        does NOT emit -- no card is surfaced.
+        Resolves to a ``ToolApprovalResponse`` on ``submit``; is cancelled
+        when the turn is cancelled or closed. If the turn is not running (a
+        Stop already reached it, or it is over), or none was attached yet, the
+        future is already cancelled and ``emit`` was not called -- no card is
+        surfaced.
     """
-    with self._lock:
-      fut = concurrent.futures.Future()
-      if self._closed:
-        # A Stop closed the coordinator this turn (cancel_turn ran). Register
-        # nothing and do NOT emit: surfacing a card here is the finding-1/2
-        # phantom -- it would render after the turn's cards were finalized and
-        # never be disabled. The pre-cancelled future makes the caller (worker
-        # fut.result() / SDK await) unwind into TurnCancelled at once.
-        fut.cancel()
-        return fut
-      self._pending[req.request_id] = fut
-      # Emit UNDER the lock: register + emit is one critical section, so a
-      # cancel_turn() (Stop) can't interleave between them and strand a card it
-      # already finalized past (the last cancel-vs-open crack). Safe to hold the
-      # lock here -- both emit targets are non-blocking (on_event queues a Qt
-      # signal; the SDK path does q.put), never UI work that could block.
-      emit(req)
-    return fut
+    if self._turn is None:
+      refused = concurrent.futures.Future()
+      refused.cancel()
+      return refused
+    return self._turn.open_interaction(
+      req.request_id, lambda: emit(req), note=tool_name)
 
   def submit(self, response):
     """Resolve the future for ``response.request_id``.
 
-    Returns ``True`` if it matched a pending request; ``False`` for an unknown
-    id or a stale click from an abandoned earlier turn (already dropped from
-    the registry at the turn boundary), which is discarded, never misapplied.
-    """
-    with self._lock:
-      fut = self._pending.pop(response.request_id, None)
-    if fut is None:
-      return False
-    if not fut.done():
-      try:
-        fut.set_result(response)
-      except concurrent.futures.InvalidStateError:
-        # Concurrently cancelled/resolved between the done() check and here
-        # (e.g. SDK-loop teardown racing a GUI-thread submit). Nothing to do.
-        pass
-    return True
+    Parameters
+    ----------
+    response : ToolApprovalResponse
+        The user's decision; ``response.request_id`` says which request it
+        answers.
 
-  def cancel_turn(self):
-    """Cancel every approval the current turn is waiting on AND close the
-    coordinator (the runner's Stop handler). Waiters wake with CancelledError;
-    a subsequent ``open`` this turn returns a pre-cancelled future without
-    surfacing a card, so a Stop racing a tool-approval ``open`` leaves no
-    phantom card. Reopened by the next ``begin_turn``."""
-    self._abandon_pending(closed=True)
+    Returns
+    -------
+    bool
+        ``True`` if it matched a request pending on the attached turn;
+        ``False`` for an unknown id or a click on the card of a turn that was
+        cancelled or is over, which is discarded, never misapplied, and before
+        the first ``attach``.
+    """
+    if self._turn is None:
+      return False
+    return self._turn.resolve_interaction(response.request_id, response)
 
   def owns(self, request_id):
-    """Whether ``request_id`` is pending (lets the runner gate a
-    deny_and_stop cancel on a matching request)."""
-    with self._lock:
-      return request_id in self._pending
+    """Whether ``request_id`` is pending on the attached turn.
+
+    Parameters
+    ----------
+    request_id : str
+
+    Returns
+    -------
+    bool
+        ``False`` for an unknown id, for one already answered or cancelled,
+        for a request of another turn, and before the first ``attach``.
+    """
+    if self._turn is None:
+      return False
+    return self._turn.owns_interaction(request_id)
+
+  def tool_name_of(self, request_id):
+    """The tool name given to ``open`` for a request of the attached turn.
+
+    It is kept while the turn is cancelling, so that a click that races a
+    cancel can still record "always allow".
+
+    Returns
+    -------
+    str or None
+        ``None`` once the turn is closed, for a request of another turn, for
+        one opened without a name, and before the first ``attach``.
+    """
+    if self._turn is None:
+      return None
+    return self._turn.interaction_note(request_id)
 
   def record_denial(self, tool_name, reason=""):
     """Note that ``tool_name`` was refused WITHOUT an approval being surfaced.
@@ -141,12 +153,3 @@ class ApprovalCoordinator:
     reason : str, optional
         Short why, for a subclass that reports it.
     """
-
-  def _abandon_pending(self, closed):
-    with self._lock:
-      self._closed = closed
-      pending = list(self._pending.values())
-      self._pending.clear()
-    for fut in pending:
-      if not fut.done():
-        fut.cancel()

@@ -9,9 +9,9 @@ load-bearing and each has a reason that is not obvious from the code:
   reading and fire a false handoff nudge.
 - **Its own event sink.** A child ``TurnDone`` delivered to the parent's handler
   unlocks the parent's UI mid-turn, after which the user's next message is
-  silently dropped by the busy guard. The sink is not a no-op, though: it is
-  the ONLY place the child's terminal disposition is observable (see
-  :class:`_TerminalOutcome`).
+  silently dropped by the busy guard. The sink forwards nothing
+  (:class:`_TerminalOutcome`); how the child's turn ended is read from what
+  its session states on ``Turn.outcome``.
 - **Its own persistence call.** ``AgentSession`` disables autosave and
   checkpointing at ``depth > 0``, so a child transcript never reaches disk
   unless this module stores it.
@@ -44,8 +44,8 @@ had a half nothing was reading:
   -- so ``AgentSession`` leaves ``stop_reason`` empty, the sink latches nothing
   and a table of known-bad finishes has nothing to look up. Measured: a review
   killed by a rate limit came back byte-identical to one that reviewed
-  everything and found nothing. ``_TerminalOutcome`` therefore records whether
-  a terminal event arrived AT ALL, not merely what it said.
+  everything and found nothing. The child's session therefore states whether
+  a terminal event arrived AT ALL (``Turn.outcome``), not merely what it said.
 - **Whose permission layer denied.** The API backends route every approval
   through ``_HeadlessApprovals`` here; ``claude_agent`` resolves permissions
   inside its own SDK callback, where nothing this module owns is consulted. So
@@ -248,21 +248,23 @@ class _HeadlessApprovals(ApprovalCoordinator):
     except Exception:
       pass
 
-  def open(self, req, emit):
+  def open(self, req, emit, tool_name=None):
     """Deny ``req`` at once, returning an already-resolved future.
 
     ``emit`` is still called so the base contract (register-then-surface) is
     preserved for any sink a caller does supply, and the denial is logged AND
     recorded so a child that came back empty-handed is diagnosable from the
-    record, not just from the log. Nothing is registered: there is no pending
-    state, hence nothing for ``cancel_turn`` to abandon.
+    record, not just from the log. Nothing is registered on the turn, so there
+    is nothing for its cancel to wake.
 
     Parameters
     ----------
     req : ToolApprovalRequest
         The request the child's session wants answered.
     emit : callable
-        The child session's ``on_event`` (a recording sink by construction).
+        The child turn's ``emit`` (its sink records only, by construction).
+    tool_name : str, optional
+        Accepted as the base class does; there is no answer to use it for.
 
     Returns
     -------
@@ -278,76 +280,24 @@ class _HeadlessApprovals(ApprovalCoordinator):
 
 
 class _TerminalOutcome:
-  """The child's private event sink: forwards nothing, remembers the end.
+  """The child's private event sink: it forwards nothing.
 
-  Two jobs in one object, because the child needs exactly one sink and both
-  jobs need it to be this module's:
+  Nothing a child emits may reach the PARENT's handler. A child ``TurnDone``
+  delivered there unlocks the parent's UI mid-turn, after which the busy
+  guard silently drops the user's next message.
 
-  - Nothing may reach the PARENT's handler. A child ``TurnDone`` delivered
-    there unlocks the parent's UI mid-turn, after which the busy guard silently
-    drops the user's next message.
-  - Something must still SEE the child's terminal disposition. ``AgentSession``
-    records only ``stop_reason`` onto the message (``_accumulate``), and the
-    canonical ``finish`` -- the one field that distinguishes a cap, a backend
-    error, a truncation and a provider block from a clean end -- exists ONLY on
-    the event. A literal no-op sink discarded it, which is what made a
-    ``claude_agent`` child capped inside its SDK subprocess byte-identical to
-    one that finished and found nothing.
-
-  ``TurnDone`` is per-round and ``AgentSession`` loops while ``finish`` stays
-  ``TOOL_USE``, so the LAST one seen is the turn's real disposition -- the same
-  latch-and-overwrite rule the headless runner uses.
-
-  A terminal event can also be ABSENT, which is a third state and not a
-  degenerate ``finish``. Every backend reports a provider failure by yielding
-  an ``AgentError`` and returning -- anthropic's ``APIError`` /
-  ``TransportError`` arms, openai's, gemini's ``_map_error``, claude_agent's
-  input-extraction guard -- so no ``TurnDone`` is ever emitted, ``_accumulate``
-  leaves ``stop_reason`` empty and ``AgentSession`` exits its loop. ``finish``
-  alone cannot tell that from a backend that reported a ``TurnDone`` carrying
-  no canonical finish, and the two mean opposite things, so both are recorded.
-
-  Attributes
-  ----------
-  finish : str
-      Canonical finish of the last round, ``""`` when none was reported.
-  saw_turn_done : bool
-      Whether the turn ENDED on a terminal event -- not whether one ever
-      arrived. A latch that only ever set was wrong for the multi-round API
-      backends, whose every completed round reports a
-      ``TurnDone(stop_reason='tool_use')`` before the next one begins: a
-      provider failure on round two therefore found the latch already set, took
-      the ``_outcome_for_finish`` path instead of the no-terminal one, and read
-      round one's ``TOOL_USE`` as a TURN CAP. The parent was told to raise a cap
-      the child never reached, for a rate limit or an outage the message never
-      mentioned. So an ``AgentError`` -- which every backend yields immediately
-      before returning without a ``TurnDone`` -- clears it again.
-  error : str
-      Message of the last ``AgentError``, ``""`` when none was reported. The
-      only account of WHY a turn with no terminal event ended.
+  It no longer remembers how the child's turn ended. That used to be worked
+  out here from the shape of the event stream -- the last ``TurnDone`` seen,
+  an ``AgentError`` clearing a latch -- and the inference was wrong whenever a
+  tool round's boundary was the last thing seen before a silent response or a
+  provider error, which then read as a turn cap. The child's session states
+  the end on ``Turn.outcome`` (finished with its canonical ``finish``,
+  cancelled, capped, a provider error with its message, no terminal event, a
+  crash), and ``run_child`` reads it there.
   """
 
-  def __init__(self):
-    self.finish = ""
-    self.saw_turn_done = False
-    self.error = ""
-
   def __call__(self, event):
-    if isinstance(event, TurnDone):
-      self.finish = event.finish or ""
-      # stop_reason is deliberately NOT latched here. AgentSession already
-      # records it onto the message (_accumulate), which is the argument this
-      # class's docstring uses to justify capturing `finish` -- the field that
-      # exists ONLY on the event. A second copy nothing read was the leftover.
-      self.saw_turn_done = True
-    elif isinstance(event, AgentError):
-      self.error = getattr(event, "message", "") or ""
-      # The turn did not end on a terminal event, whatever an earlier ROUND
-      # reported. Every backend yields this and returns, so nothing follows it
-      # in the same turn -- and if a later round does report a TurnDone, the
-      # branch above sets the latch again and this error is simply the last one
-      # the turn survived.
-      self.saw_turn_done = False
+    pass
 
 
 # The cap the child runs under when nobody named one: neither the child's own
@@ -376,6 +326,8 @@ _TRUNCATED_MARKER = (
 _ERROR_MARKER = "[Subagent ended on a backend error]"
 _NO_TEXT_MARKER = "[Subagent produced no text]"
 _PROVIDER_ERROR_MARKER = "[Subagent ended on a backend error: %s]"
+_LATE_ERROR_MARKER = (
+  "[A recoverable error arrived after the subagent's answer: %s]")
 _NO_TERMINAL_MARKER = (
   "[Subagent's turn ended with no terminal event; it did not finish]")
 _NO_MEASUREMENT_MARKER = (
@@ -1276,7 +1228,20 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
     # string is the only thing about the child it ever sees. Without the prose
     # half a child cut off mid-review is byte-identical to one that reviewed
     # everything and found nothing.
-    incomplete_reason, marker = _outcome_for_finish(outcome.finish)
+    # How the child's turn ended is read from what its session STATED
+    # (Turn.outcome), not inferred from the shape of its event stream: a
+    # boundary left over from a tool round used to make a silent next
+    # response, and a provider error, look like a turn cap.
+    from qttbx.widgets.chat.agent.turn import (
+      KIND_CANCELLED, KIND_FINISHED, KIND_NO_TERMINAL_EVENT,
+      KIND_PROVIDER_ERROR, KIND_TURN_CAP)
+    stated = getattr(getattr(child, "turn", None), "outcome", None)
+    kind = stated.kind if stated is not None else ""
+    if kind == KIND_CANCELLED:
+      cancelled = True
+    incomplete_reason, marker = "", ""
+    if kind == KIND_FINISHED:
+      incomplete_reason, marker = _outcome_for_finish(stated.finish)
     if cancelled:
       # Wins over the sink: a session-synthesized cancel is reported through
       # run_turn's return, and a TurnCancelled unwind may leave the sink
@@ -1290,24 +1255,25 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
       # exception, and that is what the record must say.
       incomplete_reason = "crashed"
       marker = _CRASH_MARKER % ("%s: %s" % (type(crash).__name__, crash))
-    elif _cap_marker(child_conv):
+    elif kind == KIND_TURN_CAP or _cap_marker(child_conv):
       # AgentSession's own cap. The transcript marker is already in final_text
       # (see _final_text), so no second one is added.
       incomplete_reason, marker = "turn_cap", ""
-    elif not outcome.saw_turn_done:
-      # No terminal event AT ALL. Every backend reports a provider failure by
-      # yielding an AgentError and returning, so there is no finish to look up
-      # and _outcome_for_finish's fail-closed table never sees it -- the turn
-      # simply stopped, and an untouched incomplete_reason reads as "it ran to
-      # its own end". The two shapes are told apart because they diagnose
-      # differently: an error has a provider message the parent can act on, a
-      # silent stop has nothing to say beyond its own name.
-      if outcome.error:
-        incomplete_reason = "error"
-        marker = _PROVIDER_ERROR_MARKER % outcome.error
-      else:
-        incomplete_reason = "no_terminal_event"
-        marker = _NO_TERMINAL_MARKER
+    elif kind == KIND_PROVIDER_ERROR:
+      # A response ended on an error with no terminal event. Every backend
+      # reports a provider failure by yielding an AgentError and returning.
+      # An error has a provider message the parent can act on.
+      incomplete_reason = "error"
+      marker = _PROVIDER_ERROR_MARKER % stated.error
+    elif kind == KIND_NO_TERMINAL_EVENT:
+      # A response was entered and ended with neither a terminal event nor
+      # an error: a silent stop has nothing to say beyond its own name.
+      incomplete_reason = "no_terminal_event"
+      marker = _NO_TERMINAL_MARKER
+    elif kind == KIND_FINISHED and not incomplete_reason and stated.late_error:
+      # A clean answer, then a recoverable error. The answer stands; the
+      # error is noted for the parent, not made the reason.
+      marker = _LATE_ERROR_MARKER % stated.late_error
     # The zero-measurement reading is computed for EVERY non-cancelled,
     # non-crashed child, whatever ended it -- it is a fact about what the child
     # got back, not an alternative to the terminal cause. Ordered as one more

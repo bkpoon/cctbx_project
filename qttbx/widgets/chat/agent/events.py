@@ -87,7 +87,8 @@ class ImageEmitted(AgentEvent):
   claude_agent backend) tool-result ``UserMessage`` payloads from
   claude's built-in tools (e.g. ``Read`` on a PNG). The session stores
   the raw bytes via ``storage.store_attachment`` and appends an image
-  ``ContentBlock`` referencing the resulting ``sha256``.
+  ``ContentBlock`` referencing the resulting ``sha256``; or, if they
+  cannot be stored, a text block that says so and why.
   """
   id: str = ""
   mime: str = ""
@@ -153,6 +154,39 @@ class TurnDone(AgentEvent):
   finish: str = ""
 
 
+#: What a ``TurnDone`` is to the loop that reads it. A *boundary* ends a tool
+#: round: the tools are dispatched and the model is asked again. A *terminal*
+#: ends the turn: nothing is dispatched and no further request goes out.
+BOUNDARY = "boundary"
+TERMINAL = "terminal"
+
+
+def classify_turn_done(event):
+  """Whether a ``TurnDone`` is a tool-round boundary or the turn's terminal.
+
+  The one place this is decided, for dispatch, for delivery and for the
+  stated outcome alike. The canonical ``finish`` decides whenever it is set.
+  The raw ``stop_reason`` decides only for an older event whose ``finish`` is
+  unset: a backend sets the two fields independently, so a raw ``tool_use``
+  beside a canonical cap is the cap.
+
+  Parameters
+  ----------
+  event : TurnDone
+
+  Returns
+  -------
+  str
+      ``BOUNDARY`` or ``TERMINAL``.
+  """
+  finish = getattr(event, "finish", "") or ""
+  if finish:
+    return BOUNDARY if finish == TOOL_USE else TERMINAL
+  if (getattr(event, "stop_reason", "") or "") == "tool_use":
+    return BOUNDARY
+  return TERMINAL
+
+
 @dataclass
 class ToolResultsBatched(AgentEvent):
   """Emitted after dispatching the tool_use blocks from one assistant turn.
@@ -191,10 +225,11 @@ class ToolResultObserved(AgentEvent):
 class AskUserQuestionRequested(AgentEvent):
   """The agent needs the user to answer one or more multiple-choice questions.
 
-  Emitted by the backend's in-process MCP tool handler when the model
-  calls the question-asking tool; the GUI renders a QuestionCard for the
-  user. The answers come back via the runner's ``submit_question_answer``,
-  with which the agent fulfills the matching pending future.
+  Emitted when the model calls the question-asking tool, by the agent's
+  in-process MCP tool handler (claude_agent) or by ``AgentSession`` (the API
+  backends); the GUI renders a QuestionCard for the user. The answers come
+  back via the runner's ``submit_question_answer``, with which whoever asked
+  fulfills the matching pending future.
 
   ``questions`` is a list of dicts shaped like the model's tool input::
 

@@ -184,7 +184,7 @@ def exercise_submit_disables_buttons_and_hides_card():
 def exercise_malformed_question_payload_unblocks_worker():
   """A malformed ask_user_question payload (not a list of question dicts)
   must not crash the card. The card is built on the GUI thread while the
-  agent worker is parked on question_queue.get(); a crash here strands that
+  agent worker is waiting for the answer; a crash here strands that
   worker forever. set_request must stay quiet AND release the waiting path
   by emitting `answered` so the worker unblocks with a safe error answer."""
   from qttbx.widgets.chat.question_card import QuestionCard

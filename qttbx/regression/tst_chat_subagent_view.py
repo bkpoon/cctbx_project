@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 from libtbx.utils import format_cpu_times, null_out, Sorry
+from qttbx.regression.chat_test_support import save_and_release
 from qttbx.widgets.chat.agent.conversation import (
   Conversation, ContentBlock, Message, SubagentRecord, TokenUsage, now)
 from qttbx.widgets.chat.agent.storage import (
@@ -53,7 +54,7 @@ def _record(sub_id="sa_abc123", final_text="# Adversarial review — m.pdb\n\nbo
 def _parent(storage, title="parent"):
   conv = Conversation.new(profile_name="phenix_assistant", model="claude-opus-5")
   conv.meta.title = title
-  storage.save(conv)
+  save_and_release(storage, conv)
   return conv
 
 

@@ -608,6 +608,7 @@ def exercise_is_tool_result_answer_predicate():
 
 
 def exercise_image_renders_link_to_attachment_when_storage_present():
+  from qttbx.regression.chat_test_support import save_and_release
   from qttbx.widgets.chat.agent.storage import ConversationStorage
   from qttbx.widgets.chat.markdown_export import conversation_to_markdown
   from qttbx.qt import QtCore, QtGui
@@ -618,7 +619,7 @@ def exercise_image_renders_link_to_attachment_when_storage_present():
   try:
     storage = ConversationStorage(project_dir=tmp, log=null_out())
     conv, Message, ContentBlock, now = _make_conv()
-    storage.save(conv)
+    save_and_release(storage, conv)
     img = QtGui.QImage(2, 2, QtGui.QImage.Format_ARGB32)
     img.fill(QtGui.QColor(0, 255, 0))
     buf = QtCore.QBuffer()
