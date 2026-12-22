@@ -61,6 +61,51 @@ def exercise_add_image_artifact_auto_advances():
     shutil.rmtree(tmp)
 
 
+def _tall_picture(directory):
+  """A 40 x 400 picture file: a label that renders ``<img src=...>`` of it
+  as rich text stands 400 px tall, one that shows the text does not."""
+  path = os.path.join(directory, "tall.png")
+  image = QtGui.QImage(40, 400, QtGui.QImage.Format_RGB32)
+  image.fill(QtGui.QColor("red"))
+  assert image.save(path), path
+  return path
+
+
+def exercise_caption_and_kind_are_shown_as_text():
+  """An artifact's caption, and its kind where nothing renders it, come out
+  of a stored conversation or a tool's result. A QLabel left to decide takes
+  markup for rich text and loads its pictures itself: a caption of
+  ``<img src='/a/local/file'>`` opened that file when it was shown."""
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  init_default_app_font(app)
+  tmp = tempfile.mkdtemp()
+  try:
+    markup = "<img src='%s'>" % _tall_picture(tmp)
+    storage = ConversationStorage(project_dir=Path(tmp), log=null_out())
+    att = storage.store_attachment("c", _png_bytes(), "image/png")
+    p = ArtifactPanel(storage=storage)
+    p.add_artifact(Artifact(
+      kind="image", payload={"conv_id": "c", "sha256": att.sha256,
+                             "mime": "image/png"}, caption=markup))
+    label = p._caption_label
+    assert label.textFormat() == QtCore.Qt.PlainText, label.textFormat()
+    assert markup in label.text(), label.text()
+    assert label.sizeHint().height() < 200, label.sizeHint()
+    # A kind nothing renders is named in a label of its own.
+    p.add_artifact(Artifact(kind=markup, payload={}))
+    unknown = [w for w in p.findChildren(QtWidgets.QLabel)
+               if w.text().startswith("No renderer")]
+    assert len(unknown) == 1, [w.text() for w in unknown]
+    assert unknown[0].textFormat() == QtCore.Qt.PlainText
+    assert unknown[0].sizeHint().height() < 200, unknown[0].sizeHint()
+    del label, unknown
+    p.close()                   # taken down here, not by the collector later
+    p.deleteLater()
+    QtWidgets.QApplication.processEvents()
+  finally:
+    shutil.rmtree(tmp)
+
+
 def exercise_user_navigation_pins_index():
   app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
   init_default_app_font(app)
@@ -218,14 +263,70 @@ def exercise_save_name_extension_follows_mime():
     shutil.rmtree(tmp)
 
 
+def exercise_a_failed_save_is_reported_as_text():
+  """What went wrong with a save is said in a box, in the storage's words,
+  and those quote the identifier out of the stored conversation. The static
+  ``QMessageBox.warning`` decides for itself whether its text is markup, and
+  rich text loads its pictures: an identifier of ``<img src='/a/local/file'>``
+  opened that file when the save failed. So the save is run for real, the
+  box it is about to show is caught at ``exec_``, and it must be the
+  plain-text one."""
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  init_default_app_font(app)
+  tmp = tempfile.mkdtemp()
+  real = (QtWidgets.QMessageBox.exec_, QtWidgets.QMessageBox.warning,
+          QtWidgets.QFileDialog.getSaveFileName)
+  shown = []
+  p = None
+
+  def exec_(box):
+    shown.append((box.textFormat(), box.text(), box.sizeHint().height(),
+                  box.parent(), box.icon()))
+    return QtWidgets.QMessageBox.Ok
+
+  def warning(*args, **kwargs):
+    raise AssertionError("the failed save was reported through "
+                         "QMessageBox.warning, which renders its text")
+  try:
+    markup = "<img src='%s'>" % _tall_picture(tmp)
+    storage = ConversationStorage(project_dir=Path(tmp), log=null_out())
+    p = ArtifactPanel(storage=storage)
+    p.add_artifact(Artifact(kind="image", caption="figure.png", payload={
+      "conv_id": "c", "sha256": markup, "mime": "image/png"}))
+    target = os.path.join(tmp, "saved.png")
+    QtWidgets.QMessageBox.exec_ = exec_
+    QtWidgets.QMessageBox.warning = warning
+    QtWidgets.QFileDialog.getSaveFileName = staticmethod(
+      lambda *args, **kwargs: (target, ""))
+    p.save_current()
+    assert len(shown) == 1, shown
+    text_format, text, height, parent, icon = shown[0]
+    assert text_format == QtCore.Qt.PlainText, text_format
+    assert "Unsafe attachment identifier" in text and "tall.png" in text, text
+    assert height < 300, height                    # no 400 px picture in it
+    assert parent is p, parent
+    assert icon == QtWidgets.QMessageBox.Warning, icon
+    assert not os.path.exists(target), target
+  finally:
+    (QtWidgets.QMessageBox.exec_, QtWidgets.QMessageBox.warning,
+     QtWidgets.QFileDialog.getSaveFileName) = real
+    if p is not None:
+      p.close()
+      p.deleteLater()
+      QtWidgets.QApplication.processEvents()
+    shutil.rmtree(tmp)
+
+
 def exercise():
   exercise_empty_state_has_no_current_artifact()
   exercise_add_image_artifact_auto_advances()
+  exercise_caption_and_kind_are_shown_as_text()
   exercise_user_navigation_pins_index()
   exercise_show_image_focuses_existing_or_inserts()
   exercise_add_artifact_dedupes_repeated_image()
   exercise_reload_skips_unchanged_width()
   exercise_save_name_extension_follows_mime()
+  exercise_a_failed_save_is_reported_as_text()
 
 
 if __name__ == "__main__":

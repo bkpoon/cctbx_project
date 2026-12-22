@@ -9,6 +9,7 @@ negligible at typical chat message sizes."""
 import re
 
 from qttbx.qt import QtCore, QtGui, QtWidgets
+from qttbx.widgets.chat.eliding import plain_tooltip
 
 # Stylesheet template; %s is filled with the platform's fixed-pitch
 # family at instance-construction time (when a QApplication exists). The
@@ -123,6 +124,16 @@ def _escape_approx_tildes(text):
   return "".join(out)
 
 
+# Qt's own stand-in for an image it cannot load (qtextimagehandler).
+_WITHHELD_ICON = ":/qt-project.org/styles/commonstyle/images/file-16.png"
+
+
+def _kind_number(kind):
+  """The number of a resource kind, whatever the binding names it by: an
+  int, a type ``int()`` reads (PySide2), or an ``enum`` member."""
+  return int(getattr(kind, "value", kind))
+
+
 class MarkdownView(QtWidgets.QTextBrowser):
   """Read-only QTextBrowser that renders accumulated markdown text."""
 
@@ -187,6 +198,36 @@ class MarkdownView(QtWidgets.QTextBrowser):
       # view instead of opening anything externally.
       self.scrollToAnchor(url.fragment())
 
+  def event(self, event):
+    """Show a link's title as the text it is.
+
+    A markdown link may carry a title (``[text](url "title")``), which Qt
+    keeps as the tooltip of those characters and shows on a hover. A
+    tooltip takes markup for rich text and loads its pictures itself, past
+    ``loadResource``: a title of ``<img src='/a/local/file'>`` opened that
+    file, and a FIFO there hung the window. The title is assistant- and
+    tool-controlled like the rest of the document.
+
+    Parameters
+    ----------
+    event : QtCore.QEvent
+
+    Returns
+    -------
+    bool
+    """
+    if event.type() == QtCore.QEvent.ToolTip:
+      title = self.cursorForPosition(self.viewport().mapFrom(
+        self, event.pos())).charFormat().toolTip()
+      if title:
+        QtWidgets.QToolTip.showText(
+          event.globalPos(), plain_tooltip(title), self)
+      else:
+        QtWidgets.QToolTip.hideText()
+        event.ignore()
+      return True
+    return super().event(event)
+
   def clear(self):                                       # noqa: A003
     """Reset the view to empty."""
     self._raw = ""
@@ -201,16 +242,37 @@ class MarkdownView(QtWidgets.QTextBrowser):
     are rendered separately by ``ImageCell`` (not through this view), so
     blocking every resource load here is safe.
 
+    The answer has to be something, not nothing. Given an empty one, Qt
+    reads the file itself, twice over: the document of Qt 5 takes it for
+    "not loaded", opens a local path and keeps its bytes, and the image
+    handler, in Qt 6 as well, loads a picture straight from the name when
+    it was handed none. An override that raises answers nothing either, so
+    a kind that cannot be read gets the image: it is not null, which is
+    all that keeps Qt from the file, whatever kind was asked for.
+
     Parameters
     ----------
-    resource_type : int
+    resource_type : int or enum member
         The ``QTextDocument.ResourceType`` Qt is requesting.
     name : QtCore.QUrl
         The resource URL embedded in the document.
 
     Returns
     -------
-    QtCore.QByteArray
-        Always empty, so nothing is loaded.
+    QtGui.QImage or QtCore.QByteArray
+        A placeholder that holds nothing of the resource: for an image, the
+        small file icon Qt itself draws for a picture it cannot load, so
+        that the reader sees one was withheld; one space for anything else.
     """
-    return QtCore.QByteArray()
+    try:
+      is_image = (_kind_number(resource_type)
+                  == _kind_number(QtGui.QTextDocument.ImageResource))
+    except (TypeError, ValueError):
+      is_image = True
+    if is_image:
+      image = QtGui.QImage(_WITHHELD_ICON)
+      if image.isNull():                      # a build without that resource
+        image = QtGui.QImage(12, 12, QtGui.QImage.Format_ARGB32)
+        image.fill(QtGui.QColor(160, 160, 160))
+      return image
+    return QtCore.QByteArray(b" ")

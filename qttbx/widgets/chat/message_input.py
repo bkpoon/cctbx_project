@@ -492,7 +492,10 @@ class MessageInput(QtWidgets.QWidget):
       chip.setFrameShape(QtWidgets.QFrame.StyledPanel)
       h = QtWidgets.QHBoxLayout(chip)
       h.setContentsMargins(4, 1, 4, 1)
-      h.addWidget(QtWidgets.QLabel(att["filename"], chip))
+      name = QtWidgets.QLabel(chip)
+      name.setTextFormat(QtCore.Qt.PlainText)      # a file's name, as text
+      name.setText(att["filename"])
+      h.addWidget(name)
       btn = QtWidgets.QToolButton(chip)
       btn.setText("x")
       btn.clicked.connect(lambda _checked=False, idx=i:

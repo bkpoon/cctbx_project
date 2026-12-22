@@ -295,6 +295,116 @@ def exercise_based_on_cycle_detected():
     shutil.rmtree(tmp)
 
 
+def exercise_a_profile_name_is_a_name_not_a_path():
+  """A name, the one asked for or a ``based_on``, is looked up in the search
+  directories. Joined to them unchecked, an absolute one named a file
+  anywhere on the machine and a ``..`` one a file beside them. A profile
+  that is a file is given to ``load_file``, which still takes a path."""
+  tmp = tempfile.mkdtemp()
+  try:
+    outside = os.path.join(tmp, "outside")
+    inside = os.path.join(tmp, "profiles")
+    _write_profile(outside, "evil", {"name": "evil", "model": "m",
+                                     "tool_policy_default": "allow"})
+    _write_profile(inside, "good", {"name": "good", "model": "m"})
+    _write_profile(os.path.join(inside, "sub"), "deeper",
+                   {"name": "deeper", "model": "m"})
+    loader = ProfileLoader(builtin_dir=Path(inside), log=null_out())
+    paths = [os.path.join(outside, "evil"), "../outside/evil",
+             os.path.join("..", "outside", "evil"), "sub/deeper",
+             "..\\outside\\evil", "C:evil", "..", "."]
+    for name in paths + [""]:
+      try:
+        loader.load(name)
+      except Sorry as e:
+        assert "profile" in str(e) and repr(name) in str(e), str(e)
+      else:
+        raise AssertionError("loaded a profile named %r" % name)
+    for name in paths:
+      _write_profile(inside, "child", {"name": "child", "based_on": name})
+      try:
+        loader.load("child")
+      except Sorry as e:
+        assert "profile" in str(e) and repr(name) in str(e), str(e)
+      else:
+        raise AssertionError("based_on %r was followed" % name)
+    # Nor is it a name with a control character in it: a line break after a
+    # real name, or the escape that moves a terminal's cursor.
+    # Nor one with a control of the upper range (U+009B starts a terminal's
+    # sequence as ESC [ does), a mark that turns the direction of the text
+    # after it, or a line break that is none in ASCII: a message quoting the
+    # name must not be able to redraw the line it is on.
+    unprintable = ("good\n", "a\tb", "x\x1b[2K", "nul\n", "\x7f",
+                   "x\x9b2K", "good\u202egnp", "a\u2028b", "a\u200bb",
+                   "a\ud800")
+    for name in unprintable:
+      try:
+        loader.load(name)
+      except Sorry as e:
+        assert "Not a profile name" in str(e) and repr(name) in str(e), (
+          str(e))
+        assert name not in str(e) and str(e).isprintable(), ascii(str(e))
+      else:
+        raise AssertionError("loaded a profile named %r" % name)
+    for name in unprintable:
+      _write_profile(inside, "child", {"name": "child", "based_on": name})
+      try:
+        loader.load("child")
+      except Sorry as e:
+        assert "Not a profile name" in str(e) and repr(name) in str(e), (
+          str(e))
+        assert str(e).isprintable(), ascii(str(e))
+      else:
+        raise AssertionError("based_on %r was followed" % name)
+    # Letters of any script are still a name.
+    _write_profile(inside, "caf\u00e9", {"name": "cafe", "model": "m"})
+    assert loader.load("caf\u00e9").name == "cafe"
+    # A name is still a name, and a file is still loaded by its path.
+    assert loader.load("good").name == "good"
+    _write_profile(inside, "console", {"name": "console", "model": "m"})
+    assert loader.load("console").name == "console"    # only starts like CON
+    # The devices of Windows are no files there, whatever follows the name:
+    # an extension, blanks, and the superscript digits it takes for 1 to 3.
+    from qttbx.widgets.chat.agent import profile as profile_module
+    devices = ["CON", "nul", "com1", "LPT9.x", "aux", "prn.json", "con ",
+               "nul  .x", "COM\u00b9", "lpt\u00b3", "CONIN$", "conout$"]
+    on_windows = profile_module._ON_WINDOWS
+    try:
+      profile_module._ON_WINDOWS = True
+      for name in devices:
+        try:
+          loader.load(name)
+        except Sorry as e:
+          assert "Not a profile name" in str(e) and repr(name) in str(e), (
+            str(e))
+        else:
+          raise AssertionError("loaded a profile named %r" % name)
+      assert loader.load("console").name == "console"
+      for name in ("conin", "com10", "lpt", "com\u2074"):  # no devices
+        try:
+          loader.load(name)
+        except Sorry as e:
+          assert "Profile not found" in str(e), str(e)
+      # Anywhere else they are names like any other. Not tried on Windows
+      # itself: with the rule off, nul.json is the device there, found and
+      # read as an empty file (Windows Server 2022; no longer so on 2025).
+      profile_module._ON_WINDOWS = False
+      if os.name != "nt":
+        _write_profile(inside, "aux", {"name": "aux", "model": "m"})
+        assert loader.load("aux").name == "aux"
+        for name in ("nul", "COM\u00b9"):
+          try:
+            loader.load(name)
+          except Sorry as e:
+            assert "Profile not found" in str(e), str(e)
+    finally:
+      profile_module._ON_WINDOWS = on_windows
+    _write_profile(outside, "mine", {"name": "mine", "based_on": "good"})
+    assert loader.load_file(os.path.join(outside, "mine.json")).model == "m"
+  finally:
+    shutil.rmtree(tmp)
+
+
 def exercise_load_file_from_explicit_path():
   """load_file reads a profile from an explicit path, not by name."""
   tmp = tempfile.mkdtemp()
@@ -798,6 +908,440 @@ def exercise_claude_sdk_option_routes_to_effort_are_rejected():
       raise Exception_expected(str(claude))
 
 
+def exercise_claude_sdk_options_cannot_change_who_approves_a_tool():
+  """On claude_agent every tool call is put to the approval callback, and
+  the agent sets the options that guarantee it after the profile's own. But
+  ``extra_args`` become flags of the ``claude`` command line as written, and
+  other options reach it too, so a profile could still switch the approval
+  off or approve tools ahead of time, by more routes than can be listed. So
+  the options and the flags a profile may set are the ones listed, and
+  anything else is refused by name."""
+  def refused(sdk_options, named):
+    try:
+      _load_body({"name": "p", "model": "m",
+                  "claude": {"sdk_options": sdk_options}})
+    except Sorry as e:
+      assert named in str(e) and "not accepted" in str(e), str(e)
+      assert "max_turns" in str(e) or "debug-to-stderr" in str(e), str(e)
+    else:
+      raise AssertionError("accepted: %s" % sdk_options)
+  for flag in ("dangerously-skip-permissions", "--dangerously-skip-permissions",
+               "allow-dangerously-skip-permissions",
+               "allowedTools", "allowed-tools", "allowedTools=Bash",
+               "permission-mode", "permission-mode=bypassPermissions",
+               "permission-prompt-tool", "inherit-permission-mode",
+               "settings", "settings={}", "setting-sources=user,project",
+               "agents", "plugin-dir", "mcp-config", "effort=max",
+               "debug=api", "debug=1", "betas=x",
+               "some-flag-of-a-later-release"):
+    refused({"extra_args": {flag: None}},
+            "claude.sdk_options.extra_args.%s" % flag)
+  for key in ("settings", "permission_prompt_tool_name", "sandbox", "skills",
+              "plugins", "agents", "hooks", "permission_mode", "allowed_tools",
+              "setting_sources", "an_option_of_a_later_release"):
+    refused({key: "x"}, "claude.sdk_options.%s" % key)
+  kept = {"max_turns": 20, "thinking": {"type": "adaptive"},
+          "env": {"HTTPS_PROXY": "http://proxy.example:3128"},
+          "extra_args": {"debug-to-stderr": None, "debug": "api",
+                         "max-thinking-tokens": "2000"}}
+  prof = _load_body({"name": "p", "model": "m",
+                     "claude": {"sdk_options": kept}})
+  assert prof.claude.sdk_options == kept, prof.claude.sdk_options
+  # Inherited through based_on, the refusal still names the route.
+  tmp = tempfile.mkdtemp()
+  try:
+    _write_profile(tmp, "parent", {
+      "name": "parent", "model": "m",
+      "claude": {"sdk_options": {"extra_args": {"allowedTools": "Bash"}}}})
+    _write_profile(tmp, "child", {"name": "child", "based_on": "parent"})
+    try:
+      ProfileLoader(builtin_dir=Path(tmp), log=null_out()).load("child")
+    except Sorry as e:
+      assert "allowedTools" in str(e), str(e)
+    else:
+      raise AssertionError("an inherited allowedTools was accepted")
+  finally:
+    shutil.rmtree(tmp)
+
+
+def _sdk_options_refused(sdk_options, *named):
+  """Load a profile with ``sdk_options``; it must be refused, naming each of
+  ``named``. Returns the message."""
+  try:
+    _load_body({"name": "p", "model": "m",
+                "claude": {"sdk_options": sdk_options}})
+  except Sorry as e:
+    for text in named:
+      assert text in str(e), (text, str(e))
+    return str(e)
+  raise AssertionError("accepted: %r" % (sdk_options,))
+
+
+def exercise_claude_sdk_options_take_only_values_of_their_kind():
+  """The value of an accepted option becomes words of the ``claude`` command
+  line too. Unchecked, a word with a leading dash where a number belongs
+  stood there as ``--max-turns --dangerously-skip-permissions``; a flag name
+  with an ``=`` and a value put a free-standing word after it
+  (``--debug=1 mcp``); a value on a flag that takes none did the same; and
+  a flag left without its value (``--betas``) stood directly before the next
+  flag. So each option and flag takes values of its own kind only."""
+  dash = "--dangerously-skip-permissions"
+  for key in ("max_turns", "max_buffer_size", "load_timeout_ms",
+              "max_budget_usd", "fallback_model"):
+    message = _sdk_options_refused(
+      {key: dash}, "claude.sdk_options.%s must be" % key)
+    assert "not accepted" not in message, message   # the name was fine
+  for key in ("max_turns", "max_buffer_size", "load_timeout_ms"):
+    for value in (-1, 2.5, True, "2 0", "20\n", [20], {"n": 20}):
+      _sdk_options_refused({key: value},
+                           "claude.sdk_options.%s must be" % key)
+  # These two the SDK computes with, so digits in a string will not do: a
+  # timeout it divides, and a size it compares with a count of bytes.
+  for key in ("load_timeout_ms", "max_buffer_size"):
+    for value in ("60000", "0"):
+      _sdk_options_refused({key: value},
+                           "claude.sdk_options.%s must be" % key)
+  # -0.0 is not less than zero, and still stood there as "-0.0".
+  for value in (-0.5, -0.0, True, "1e3", "10\n", float("inf"), float("nan"),
+                [1]):
+    _sdk_options_refused({"max_budget_usd": value},
+                         "claude.sdk_options.max_budget_usd must be")
+  for value in ("two words", "a,b", "", "name\n", 5, ["opus"]):
+    _sdk_options_refused({"fallback_model": value},
+                         "claude.sdk_options.fallback_model must be")
+  # A list is a list: a bare string was joined letter by letter.
+  for value in ("context-1m", [dash], ["a,b"], ["a b"], ["a\n"], [5],
+                {"a": 1}):
+    _sdk_options_refused({"betas": value},
+                         "claude.sdk_options.betas must be")
+  for value in ({"total": dash}, {"total": -1}, {}, 5000, [5000]):
+    _sdk_options_refused({"task_budget": value},
+                         "claude.sdk_options.task_budget must be")
+  for value in ({"type": "enabled", "budget_tokens": dash},
+                {"type": "enabled"},                # the count is not optional
+                {"type": dash}, {"type": "adaptive", "display": dash},
+                {"display": "summarized"}, "adaptive", ["adaptive"]):
+    _sdk_options_refused({"thinking": value},
+                         "claude.sdk_options.thinking must be")
+  # env: names and text. Pairs in a list became an environment unannounced,
+  # and its values are never shown: one may be a credential.
+  for value in ([["ANTHROPIC_BASE_URL", "http://elsewhere"]], {"A": 1},
+                {"A": None}, {"": "x"}, {"A=B": "x"}, "A=1", 5):
+    message = _sdk_options_refused({"env": value},
+                                   "claude.sdk_options.env must be")
+    assert "elsewhere" not in message, message
+  secret = _sdk_options_refused({"env": {"TOKEN": ["s3cret-value"]}},
+                                "claude.sdk_options.env must be")
+  assert "s3cret" not in secret, secret
+  # Nor what cannot be handed to a process at all: a NUL, and half of a
+  # surrogate pair, which stopped the session at the start with an error
+  # about an encoding.
+  for value in ({"A": "x\0y"}, {"A\0B": "x"}, {"A": "s3cret\ud800"},
+                {"A\udfff": "x"}):
+    message = _sdk_options_refused({"env": value},
+                                   "claude.sdk_options.env must be")
+    assert "s3cret" not in message, message
+  # Zero where it lifts a limit or ends the session: a turn cap of 0 was no
+  # cap at all (the SDK leaves the flag out, also for a headless run), a
+  # buffer of 0 failed on the first message, a timeout of 0 ms had run out
+  # before it began.
+  for key, zeros in (("max_turns", (0, "0", "00")),
+                     ("max_buffer_size", (0,)), ("load_timeout_ms", (0,)),
+                     ("max_budget_usd", (0, 0.0, "0", "0.00")),
+                     ("task_budget", ({"total": 0}, {"total": "0"}))):
+    for value in zeros:
+      message = _sdk_options_refused(
+        {key: value}, "claude.sdk_options.%s must be" % key)
+      assert "one or more" in message or "above zero" in message, message
+  # Digits are the ten of ASCII: int() reads those of other scripts too.
+  other_digits = "\u0662\u0660"                     # Arabic-Indic 20
+  assert other_digits.isdigit() and int(other_digits) == 20
+  _sdk_options_refused({"max_turns": other_digits},
+                       "claude.sdk_options.max_turns must be")
+  _sdk_options_refused({"task_budget": {"total": other_digits}},
+                       "claude.sdk_options.task_budget must be")
+  _sdk_options_refused(
+    {"thinking": {"type": "enabled", "budget_tokens": other_digits}},
+    "claude.sdk_options.thinking must be")
+  _sdk_options_refused({"extra_args": {"max-thinking-tokens": other_digits}},
+                       "claude.sdk_options.extra_args.max-thinking-tokens")
+  # The flags of extra_args, each by its own rule.
+  flag = "claude.sdk_options.extra_args.%s must be"
+  for value in ("mcp", True, 1, ""):               # it takes no value at all
+    _sdk_options_refused({"extra_args": {"debug-to-stderr": value}},
+                         flag % "debug-to-stderr")
+  for value in (None, dash, "a b", "a\n", ["x"], 5, ""):   # nor without one
+    _sdk_options_refused({"extra_args": {"betas": value}}, flag % "betas")
+  for value in (dash, "api hooks", "api\n", True, 3, ""):
+    _sdk_options_refused({"extra_args": {"debug": value}}, flag % "debug")
+  for value in (None, dash, "-1", -1, 2.5, True, "2k"):
+    _sdk_options_refused({"extra_args": {"max-thinking-tokens": value}},
+                         flag % "max-thinking-tokens")
+  for value in (["debug"], "debug", 5):
+    _sdk_options_refused({"extra_args": value},
+                         "claude.sdk_options.extra_args must be")
+  for value in ("max_turns=20", ["max_turns"], 5):
+    _sdk_options_refused(value, "claude.sdk_options must be")
+  # What is refused whole is not shown: it may hold a credential.
+  message = _sdk_options_refused(["env", "TOKEN=s3cret-value"],
+                                 "claude.sdk_options must be")
+  assert "s3cret" not in message, message
+  # Every fault is named at once, with the unknown names.
+  _sdk_options_refused(
+    {"max_turns": dash, "betas": "x", "settings": "{}"},
+    "claude.sdk_options.max_turns must be", "claude.sdk_options.betas must be",
+    "claude.sdk_options.settings is not accepted")
+  # What a profile was written to say still loads, as written.
+  kept = {
+    "max_turns": "20", "max_buffer_size": 1 << 20,
+    "load_timeout_ms": 1, "max_budget_usd": 2.5,
+    "fallback_model": "us.anthropic.claude-opus-4-8[1m]-v1:0",
+    "betas": ["context-1m-2025-08-07", "task-budgets-2026-03-13"],
+    "task_budget": {"total": 200000},
+    "thinking": {"type": "enabled", "budget_tokens": 8000,
+                 "display": "summarized"},
+    "env": {"HTTPS_PROXY": "http://proxy.example:3128", "EMPTY": ""},
+    "extra_args": {"debug": "api,!statsig", "debug-to-stderr": None,
+                   "betas": "a-1,b-2", "max-thinking-tokens": 2000}}
+  prof = _load_body({"name": "p", "model": "m",
+                     "claude": {"sdk_options": kept}})
+  assert prof.claude.sdk_options == kept, prof.claude.sdk_options
+  # The least of each still loads; and a thinking budget of 0, which
+  # lifts no limit.
+  for more in ({"thinking": {"type": "disabled"}}, {"max_budget_usd": "10"},
+               {"extra_args": {"debug": None}}, {"extra_args": {}},
+               {"betas": []}, {"env": {}}, {"max_turns": 1},
+               {"max_turns": "1"}, {"max_buffer_size": 1},
+               {"max_budget_usd": 0.01}, {"max_budget_usd": "0.5"},
+               {"task_budget": {"total": 1}},
+               {"thinking": {"type": "enabled", "budget_tokens": 0}},
+               {"extra_args": {"max-thinking-tokens": 0}}):
+    prof = _load_body({"name": "p", "model": "m",
+                       "claude": {"sdk_options": more}})
+    assert prof.claude.sdk_options == more, prof.claude.sdk_options
+  # A null option is one not set, and is not handed on as None: a None
+  # stood in the way of every default that is given by setdefault, the
+  # turn cap of a headless run among them. In a profile based on another
+  # it leaves the inherited value in place, as a null does everywhere.
+  prof = _load_body({"name": "p", "model": "m", "claude": {"sdk_options": {
+    "max_turns": None, "thinking": None, "max_budget_usd": 1}}})
+  assert prof.claude.sdk_options == {"max_budget_usd": 1}, (
+    prof.claude.sdk_options)
+  tmp = tempfile.mkdtemp()
+  try:
+    _write_profile(tmp, "parent", {
+      "name": "parent", "model": "m",
+      "claude": {"sdk_options": {"max_turns": 20, "max_budget_usd": 1}}})
+    _write_profile(tmp, "child", {
+      "name": "child", "based_on": "parent",
+      "claude": {"sdk_options": {"max_turns": None}}})
+    child = ProfileLoader(builtin_dir=Path(tmp), log=null_out()).load("child")
+    assert child.claude.sdk_options == {"max_turns": 20,
+                                        "max_budget_usd": 1}, (
+      child.claude.sdk_options)
+    # In extra_args a null is no absence: it is the flag that takes no
+    # value. A child's was dropped whenever its parent had extra_args too.
+    _write_profile(tmp, "parent", {
+      "name": "parent", "model": "m", "claude": {"sdk_options": {
+        "max_turns": 20, "extra_args": {"debug": "api", "betas": "a-1"}}}})
+    _write_profile(tmp, "child", {
+      "name": "child", "based_on": "parent", "claude": {"sdk_options": {
+        "max_turns": None,
+        "extra_args": {"debug-to-stderr": None, "debug": None}}}})
+    child = ProfileLoader(builtin_dir=Path(tmp), log=null_out()).load("child")
+    assert child.claude.sdk_options == {
+      "max_turns": 20, "extra_args": {
+        "debug": None, "betas": "a-1", "debug-to-stderr": None}}, (
+      child.claude.sdk_options)
+  finally:
+    shutil.rmtree(tmp)
+
+
+def exercise_what_a_profile_writes_is_quoted_not_printed():
+  """A message about a profile quotes the profile: an option it may not
+  set, a key that is not known, the file it names for its prompt. Those are
+  text from a file that may not be the user's, and printed as they are they
+  could write to the terminal: an escape that clears the line, a mark that
+  turns the text around. They are shown with such characters written out,
+  and no longer than a line."""
+  bad = ("x\x1b[2K", "y\x9bz", "a\u202eb", "two\nlines", "half\ud800")
+  for key in bad:
+    for options in ({key: 1}, {"extra_args": {key: None}}):
+      message = _sdk_options_refused(options, "not accepted")
+      assert message.isprintable(), ascii(message)
+      shown = key.encode("unicode_escape").decode("ascii")
+      assert shown in message, (shown, ascii(message))
+  message = _sdk_options_refused({"k" * 5000: 1}, "not accepted")
+  assert "k" * 100 not in message and "kkk..." in message, message[:300]
+  message = _sdk_options_refused({"extra_args": {"f" * 5000: None}},
+                                 "not accepted")
+  assert "f" * 100 not in message and "fff..." in message, message[:300]
+  # An option that is known is still named as it is.
+  message = _sdk_options_refused({"settings": "{}"}, "not accepted")
+  assert "claude.sdk_options.settings is not accepted" in message, message
+  tmp = tempfile.mkdtemp()
+  try:
+    import io
+    for key in bad:
+      log = io.StringIO()
+      _write_profile(tmp, "p", {"name": "p", "model": "m", key: 1})
+      ProfileLoader(builtin_dir=Path(tmp), log=log).load("p")
+      said = log.getvalue()
+      assert "unknown key" in said, said
+      assert said.rstrip("\n").isprintable(), ascii(said)
+      assert key.encode("unicode_escape").decode("ascii") in said, ascii(said)
+    for named in ("../out\x1b[2K.md", "gone\x9b2K.md", "gone\u202e.md"):
+      _write_profile(tmp, "p", {"name": "p", "model": "m",
+                                "system_prompt_file": named})
+      try:
+        ProfileLoader(builtin_dir=Path(tmp), log=null_out()).load("p")
+      except Sorry as e:
+        assert "system_prompt_file" in str(e), str(e)
+        assert str(e).isprintable(), ascii(str(e))
+      else:
+        raise AssertionError("loaded with the prompt file %r" % named)
+  finally:
+    shutil.rmtree(tmp)
+
+
+def exercise_a_model_is_a_name():
+  """``model`` becomes a word of the ``claude`` command line, after
+  ``--model``. One with a leading dash stood there as a flag
+  (``--model --x``), and what is not text at all reached the backend as it
+  was. It is a name, in a profile's own words or handed down, or empty: a
+  child's profile leaving the model to its parent."""
+  for bad in ("--dangerously-skip-permissions", "-x", 5, ["opus"],
+              {"id": "opus"}, True, None, "opus\n", "o\x1b[2Kpus",
+              "opus\u202e"):
+    try:
+      _load_body({"name": "p", "model": bad})
+    except Sorry as e:
+      assert "model must be" in str(e), str(e)
+      assert str(e).isprintable(), ascii(str(e))
+    else:
+      raise AssertionError("loaded with the model %r" % (bad,))
+  for good in ("opus", "claude-opus-5-5[1m]", "gpt-5.2",
+               "us.anthropic.claude-opus-4-8-v1:0", "@cf/meta/llama-3",
+               "accounts/fireworks/models/llama-v3p1", "qwen2.5:14b",
+               "My Deployment",
+               ""):               # a child's profile deferring to its parent
+    assert _load_body({"name": "p", "model": good}).model == good
+  tmp = tempfile.mkdtemp()
+  try:
+    _write_profile(tmp, "parent", {"name": "parent", "model": "--x"})
+    _write_profile(tmp, "child", {"name": "child", "based_on": "parent",
+                                  "model": "opus"})
+    loader = ProfileLoader(builtin_dir=Path(tmp), log=null_out())
+    try:
+      loader.load("child")                # the parent is loaded on its own
+    except Sorry as e:
+      assert "model must be" in str(e), str(e)
+    else:
+      raise AssertionError("a parent with the model --x was loaded")
+    # A child's null takes the parent's, as a null does everywhere.
+    _write_profile(tmp, "parent", {"name": "parent", "model": "opus"})
+    _write_profile(tmp, "child", {"name": "child", "based_on": "parent",
+                                  "model": None})
+    assert loader.load("child").model == "opus"
+  finally:
+    shutil.rmtree(tmp)
+
+
+def exercise_max_thinking_tokens_is_not_an_option_here():
+  """The SDK passes over ``max_thinking_tokens`` whenever ``thinking`` is
+  set, and the agent always sets it, so the option never gave a profile its
+  budget. It is refused, with the spelling that does: an option on the
+  accepted list that does nothing says a setting took when it did not. The
+  flag of the same name in ``extra_args`` is another route, and stays."""
+  message = _sdk_options_refused(
+    {"max_thinking_tokens": 2000},
+    "claude.sdk_options.max_thinking_tokens is not accepted",
+    '"budget_tokens"', "thinking")
+  assert "max_thinking_tokens" not in message.split(
+    "A profile may set these in claude.sdk_options:")[1].split(";")[0], message
+  kept = {"thinking": {"type": "enabled", "budget_tokens": 2000},
+          "extra_args": {"max-thinking-tokens": 2000}}
+  prof = _load_body({"name": "p", "model": "m",
+                     "claude": {"sdk_options": kept}})
+  assert prof.claude.sdk_options == kept, prof.claude.sdk_options
+  # The pointer is given for this option only.
+  other = _sdk_options_refused({"add_dirs": ["/"]}, "not accepted")
+  assert "budget_tokens" not in other, other
+
+
+def exercise_claude_sdk_options_can_cut_the_tools_down():
+  """``tools`` only takes away: it lists the built-in tools the session has,
+  which a tool policy does not reach. ``strict_mcp_config``, no MCP server
+  but the ones phenix.agent names, is on for every session, and a profile
+  that states it loads with either value. Both are held to their kind: a
+  string for the list meant every tool, and any text meant yes."""
+  kept = {"tools": ["Read", "Grep", "Glob"], "strict_mcp_config": True}
+  prof = _load_body({"name": "p", "model": "m",
+                     "claude": {"sdk_options": kept}})
+  assert prof.claude.sdk_options == kept, prof.claude.sdk_options
+  for more in ({"tools": []}, {"strict_mcp_config": False}):
+    prof = _load_body({"name": "p", "model": "m",
+                       "claude": {"sdk_options": more}})
+    assert prof.claude.sdk_options == more, prof.claude.sdk_options
+  for value in ("Read", ["--dangerously-skip-permissions"], ["Read,Bash"],
+                ["Bash(rm:*)"], [5], {"type": "preset"}):
+    _sdk_options_refused({"tools": value}, "claude.sdk_options.tools must be")
+  for value in ("no", "true", 1, 0, []):
+    _sdk_options_refused({"strict_mcp_config": value},
+                         "claude.sdk_options.strict_mcp_config must be")
+  # The message that lists what is accepted has them.
+  message = _sdk_options_refused({"add_dirs": ["/"]}, "not accepted")
+  assert "tools" in message and "strict_mcp_config" in message, message
+  # What widens stays out: where files are read with no card, and by whom.
+  for key in ("add_dirs", "cwd", "disallowed_tools", "allowed_tools",
+              "mcp_servers", "user"):
+    _sdk_options_refused({key: ["x"]},
+                         "claude.sdk_options.%s is not accepted" % key)
+
+
+def exercise_a_strict_mcp_config_of_false_is_said_to_have_no_effect():
+  """The option is on for every session, so a profile that sets it to
+  ``false`` does not get what it asks for. The profile loads, and the
+  loader's log has one line that says so and names the file that states it,
+  as for a key the loader does not know. The value the agent uses anyway, and
+  an option that is not set, are not worth a line."""
+  import io
+
+  def said_on_loading(**profiles):
+    """The lines logged when the profile ``p`` is loaded, each profile given
+    as its ``sdk_options`` and what it is based on."""
+    tmp = tempfile.mkdtemp()
+    try:
+      for name, (sdk_options, based_on) in profiles.items():
+        body = {"name": name, "model": "m",
+                "claude": {"sdk_options": sdk_options}}
+        if based_on is not None:
+          body["based_on"] = based_on
+        _write_profile(tmp, name, body)
+      log = io.StringIO()
+      ProfileLoader(builtin_dir=Path(tmp), log=log).load("p")
+      return log.getvalue().splitlines()
+    finally:
+      shutil.rmtree(tmp)
+
+  off, on = {"strict_mcp_config": False}, {"strict_mcp_config": True}
+  # Named with its file: the profile's own, or the one it is based on, and
+  # not a second time for the value that is handed down.
+  for profiles, named in (
+      (dict(p=(off, None)), "p.json"),
+      (dict(p=(off, "base"), base=(on, None)), "p.json"),
+      (dict(p=({}, "base"), base=(off, None)), "base.json"),
+      (dict(p=(on, "base"), base=(off, None)), "base.json")):
+    said = said_on_loading(**profiles)
+    assert len(said) == 1, (profiles, said)
+    assert named in said[0], (profiles, said)
+    assert "claude.sdk_options.strict_mcp_config" in said[0], said
+    assert "no effect" in said[0], said
+  for sdk_options in (on, {}, {"strict_mcp_config": None}, None):
+    said = said_on_loading(p=(sdk_options, None))
+    assert said == [], (sdk_options, said)
+
+
 def exercise_portkey_tools_reasoning_effort_is_gone():
   """The Portkey-only knob is replaced by `effort`; an old profile still
   carrying it loads (nested portkey keys are read one by one) but the
@@ -1044,6 +1588,7 @@ def exercise():
   exercise_based_on_child_system_prompt_overrides_parent_prompt_file()
   exercise_based_on_does_not_weaken_mutual_exclusivity_gate()
   exercise_based_on_cycle_detected()
+  exercise_a_profile_name_is_a_name_not_a_path()
   exercise_load_file_from_explicit_path()
   exercise_load_file_based_on_sibling_wins_over_builtin()
   exercise_load_file_does_not_mutate_loader_search_dirs()
@@ -1071,6 +1616,13 @@ def exercise():
   exercise_effort_bad_value_raises_naming_the_key()
   exercise_effort_inherited_and_overridden_via_based_on()
   exercise_claude_sdk_option_routes_to_effort_are_rejected()
+  exercise_claude_sdk_options_cannot_change_who_approves_a_tool()
+  exercise_claude_sdk_options_take_only_values_of_their_kind()
+  exercise_what_a_profile_writes_is_quoted_not_printed()
+  exercise_a_model_is_a_name()
+  exercise_max_thinking_tokens_is_not_an_option_here()
+  exercise_claude_sdk_options_can_cut_the_tools_down()
+  exercise_a_strict_mcp_config_of_false_is_said_to_have_no_effect()
   exercise_portkey_tools_reasoning_effort_is_gone()
   exercise_profile_backend_unknown_raises()
   exercise_server_tools_parsed_and_defaults_empty()
