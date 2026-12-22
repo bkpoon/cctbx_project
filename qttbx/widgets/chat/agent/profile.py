@@ -261,6 +261,15 @@ class Profile:
   source_path: Path = None                             # which file this came from
 
 
+# The device names of Windows, which neither an extension nor blanks after
+# the name turn back into a file there; it takes the superscript digits for
+# 1 to 3. Anywhere else they are names like any other.
+_WINDOWS_DEVICE = re.compile(
+  r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[0-9\u00b9\u00b2\u00b3])"
+  r" *(\..*)?\Z", re.IGNORECASE)
+_ON_WINDOWS = os.name == "nt"
+
+
 class ProfileLoader:
   """Resolve and load profiles with cascading override and inheritance.
 
@@ -347,7 +356,29 @@ class ProfileLoader:
     ``_seen`` carries the chain of already-visited names so an inheritance
     cycle raises rather than recursing forever. ``extra_dirs`` are searched
     ahead of ``self.search_dirs`` (threaded from :meth:`load_file`).
+
+    ``name`` is the one asked for or a ``based_on``, and must be a name: one
+    path segment. Joined to a search directory unchecked, an absolute one
+    is a file anywhere and a ``..`` one a file outside the directory. A
+    device name of Windows (``CON``, ``NUL``, ``COM1``) is no profile
+    either: with ``.json`` after it, it can still be the device there. Nor
+    is one with a character that is not printable: the controls of both
+    ranges (U+009B starts a terminal's sequence as ESC [ does), the marks
+    that turn the direction of text, a line break of any kind. The
+    messages below quote a name that has passed.
     """
+    from qttbx.widgets.chat.agent.storage import _safe_segment
+    try:
+      _safe_segment(name, "profile")
+      if not str(name).isprintable():
+        raise Sorry("a character that is not printable")
+      if _ON_WINDOWS and _WINDOWS_DEVICE.match(str(name)):
+        raise Sorry("a device name")
+    except Sorry:
+      raise Sorry(
+        "Not a profile name: %r. A profile, and the based_on of one, is "
+        "looked up by name in the profile directories; a profile kept "
+        "elsewhere is passed to --profile by its path." % (name,))
     if name in _seen:
       raise Sorry("Profile inheritance cycle: %s -> %s"
                   % (" -> ".join(_seen), name))
@@ -381,6 +412,15 @@ class ProfileLoader:
     if not isinstance(data, dict):
       raise Sorry("Profile %s: top-level JSON must be an object" % path)
 
+    # Accepted, but without effect: the agent turns this on for every session.
+    # Looked for in what this file states, before the merge below: a parent's
+    # file has its own line from when the parent was loaded.
+    claude = data.get("claude")
+    stated = claude.get("sdk_options") if isinstance(claude, dict) else None
+    if isinstance(stated, dict) and stated.get("strict_mcp_config") is False:
+      print("profile %s: claude.sdk_options.strict_mcp_config is false, which "
+            "has no effect (it is always on)" % path, file=self.log)
+
     # Inheritance: parent first, child overrides.
     based_on = data.get("based_on")
     if based_on:
@@ -404,7 +444,7 @@ class ProfileLoader:
     for k in data.keys():
       if k not in _KNOWN_KEYS:
         print("profile %s: unknown key '%s' (ignored)"
-              % (path, k), file=self.log)
+              % (path, _written_out(k)), file=self.log)
 
     # Required fields.
     if "name" not in data:
@@ -438,7 +478,11 @@ class ProfileLoader:
 
 # ---- helpers ---------------------------------------------------------------
 
-def _deep_merge(base, override):
+# Where a null is a value and not an absence: the flag that takes none.
+_NULL_IS_A_VALUE = (("claude", "sdk_options", "extra_args"),)
+
+
+def _deep_merge(base, override, _path=()):
   """Recursively overlay ``override`` onto ``base``, returning a new dict.
 
   Used by ``based_on`` inheritance: ``base`` is the parent profile
@@ -448,7 +492,9 @@ def _deep_merge(base, override):
   keeps the parent's other sub-keys; scalars and lists replace wholesale.
   An ``override`` value of ``None`` is skipped so an explicit null in the
   child never evicts an inherited value (preserving the prior shallow
-  merge's ``v is not None`` filter).
+  merge's ``v is not None`` filter). Not in ``claude.sdk_options.extra_args``:
+  a null there is the flag that takes no value, and a child's was dropped
+  whenever its parent had ``extra_args`` as well.
 
   Parameters
   ----------
@@ -464,10 +510,10 @@ def _deep_merge(base, override):
   """
   out = dict(base)
   for k, v in override.items():
-    if v is None:
+    if v is None and _path not in _NULL_IS_A_VALUE:
       continue
     if isinstance(v, dict) and isinstance(out.get(k), dict):
-      out[k] = _deep_merge(out[k], v)
+      out[k] = _deep_merge(out[k], v, _path + (k,))
     else:
       out[k] = v
   return out
@@ -504,6 +550,196 @@ def _coerce_int(value, field, source_path):
                 % (source_path, field, value))
 
 
+# One word of a command line that cannot be taken for a flag (no leading
+# dash) nor for two things (no blank, no comma).
+_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]*\Z")
+_DEBUG_FILTER = re.compile(r"[A-Za-z0-9!*][A-Za-z0-9_.:!*,-]*\Z")
+_DECIMAL = re.compile(r"[0-9]+(\.[0-9]+)?\Z")
+
+
+def _whole(value):
+  """A whole number, zero or more, as a number or in digits: the ten of
+  ASCII, since int() reads the digits of other scripts as well."""
+  if isinstance(value, bool):
+    return False
+  if isinstance(value, int):
+    return value >= 0
+  return isinstance(value, str) and value.isascii() and value.isdigit()
+
+
+def _one_up(value):
+  """A whole number, one or more, as a number or in digits. For a limit:
+  zero lifts one (the SDK leaves ``--max-turns`` out for 0) or lets nothing
+  through."""
+  if isinstance(value, str):
+    return _whole(value) and value.strip("0") != ""
+  return _whole(value) and value >= 1
+
+
+def _count(value):
+  """A whole number, one or more, as a number: for what the SDK computes
+  with, where digits in a string end in a TypeError. A buffer of 0 bytes
+  fails on the first message, a timeout of 0 ms has run out at once."""
+  return (isinstance(value, int) and not isinstance(value, bool)
+          and value >= 1)
+
+
+def _amount(value):
+  """A number above zero and finite, as a number or in digits."""
+  if isinstance(value, bool):
+    return False
+  if isinstance(value, (int, float)):
+    return 0 < value < float("inf")                # False for NaN as well
+  return (isinstance(value, str) and bool(_DECIMAL.match(value))
+          and value.strip("0.") != "")
+
+
+def _word(value, pattern=_WORD):
+  return isinstance(value, str) and bool(pattern.match(value))
+
+
+def _words(value, pattern=_WORD):
+  return (isinstance(value, list)
+          and all(_word(item, pattern) for item in value))
+
+
+def _thinking(value):
+  """A thinking configuration the SDK can read: it looks ``type`` up, and
+  for ``enabled`` the count, without asking whether they are there."""
+  if not isinstance(value, dict):
+    return False
+  kind = value.get("type")
+  if kind == "enabled":
+    if not _whole(value.get("budget_tokens")):
+      return False
+  elif not (isinstance(kind, str) and kind in ("adaptive", "disabled")):
+    return False
+  return "display" not in value or _word(value["display"])
+
+
+def _process_text(value):
+  """Text that can be handed to a process: no NUL, and nothing without an
+  encoding (half of a surrogate pair raised when the session started)."""
+  if not isinstance(value, str) or "\0" in value:
+    return False
+  try:
+    value.encode("utf-8")
+  except UnicodeEncodeError:
+    return False
+  return True
+
+
+def _variables(value):
+  return isinstance(value, dict) and all(
+    _process_text(name) and name and "=" not in name and _process_text(text)
+    for name, text in value.items())
+
+
+def _written_out(text, limit=48):
+  """``text`` for a message: each character that is not printable as its
+  escape, and no more than ``limit`` characters. What a profile writes may
+  not be the user's, and printed as it is it could write to the terminal
+  (an escape that clears the line, a mark that turns the text around)."""
+  out = "".join(ch if ch.isprintable()
+                else ch.encode("unicode_escape").decode("ascii")
+                for ch in str(text))
+  return out if len(out) <= limit else out[:limit - 3] + "..."
+
+
+def _shown(value):
+  """A value for a message: as ``repr`` writes it, which escapes what is
+  not printable, and no more than 48 characters."""
+  text = repr(value)
+  return text if len(text) <= 48 else text[:45] + "..."
+
+
+# What a profile may put in claude.sdk_options, and which flags of the claude
+# command line in its extra_args. Lists of what is accepted, not of what is
+# refused: an option or a flag can switch tool approval off, approve tools
+# ahead of time or load code by more routes than can be named (settings, a
+# sandbox, skills, plugins, agent definitions, and whatever a later release
+# adds), so one that is not known to be harmless is not passed on. With each,
+# the values it takes: a value becomes words of the command line as well, and
+# one of another kind stood there as a flag of its own, or left the flag
+# before it without its value. ``env`` is held to names and text; what the
+# variables do is not looked into here.
+_WHOLE = "a whole number, zero or more"
+_ONE_UP = "a whole number, one or more"
+_COUNT = "a whole number, one or more, and not in quotes"
+_SDK_OPTION_KINDS = {
+  "betas": (_words, "a list of names"),
+  "env": (_variables, "an object of variable names and text values"),
+  "fallback_model": (_word, "a model name"),
+  "load_timeout_ms": (_count, _COUNT),
+  "max_budget_usd": (_amount, "a number above zero"),
+  "max_buffer_size": (_count, _COUNT),
+  "max_turns": (_one_up, _ONE_UP),
+  # No MCP server but the ones phenix.agent names. The agent turns it on for
+  # every session, after the profile's options, so a profile's value has no
+  # effect; one that says false is told so when it is loaded (_load_path).
+  "strict_mcp_config": (lambda value: isinstance(value, bool),
+                        "true or false"),
+  "task_budget": (lambda value: isinstance(value, dict)
+                  and _one_up(value.get("total")),
+                  'an object with a whole number "total", one or more'),
+  "thinking": (_thinking,
+               'an object with "type" adaptive, disabled, or enabled with a '
+               'whole number "budget_tokens", and at most a "display" word'),
+  # Only takes away: the built-in tools the session has.
+  "tools": (_words, "a list of tool names"),
+}
+_EXTRA_ARG_KINDS = {
+  "betas": (lambda value: isinstance(value, str)
+            and all(_word(name) for name in value.split(",")),
+            "names separated by commas"),
+  "debug": (lambda value: value is None or _word(value, _DEBUG_FILTER),
+            'null, or a filter such as "api,hooks"'),
+  "debug-to-stderr": (lambda value: value is None,
+                      "null: the flag takes no value"),
+  "max-thinking-tokens": (_whole, _WHOLE),
+}
+SDK_OPTIONS_ACCEPTED = tuple(sorted(list(_SDK_OPTION_KINDS) + ["extra_args"]))
+EXTRA_ARGS_ACCEPTED = tuple(sorted(_EXTRA_ARG_KINDS))
+
+
+def _sdk_option_faults(sdk_options):
+  """Name each accepted option or flag whose value is not of its kind.
+
+  The values of ``env`` are not shown: one may be a credential.
+
+  Parameters
+  ----------
+  sdk_options : dict
+      A profile's ``claude.sdk_options``.
+
+  Returns
+  -------
+  list of str
+      One clause for each fault; empty when there is none.
+  """
+  shown = _shown
+  faults = []
+  for key, value in sdk_options.items():
+    if key not in _SDK_OPTION_KINDS:
+      continue
+    accepts, kind = _SDK_OPTION_KINDS[key]
+    if not accepts(value):
+      faults.append("claude.sdk_options.%s must be %s%s" % (
+        key, kind, "" if key == "env" else ", not %s" % shown(value)))
+  extra_args = sdk_options.get("extra_args")
+  if extra_args is not None and not isinstance(extra_args, dict):
+    faults.append("claude.sdk_options.extra_args must be an object of flags, "
+                  "not %s" % shown(extra_args))
+    extra_args = None
+  for flag, value in (extra_args or {}).items():
+    if flag in _EXTRA_ARG_KINDS:
+      accepts, kind = _EXTRA_ARG_KINDS[flag]
+      if not accepts(value):
+        faults.append("claude.sdk_options.extra_args.%s must be %s, not %s"
+                      % (flag, kind, shown(value)))
+  return faults
+
+
 def _build_profile(data, source_path):
   """Construct a ``Profile`` from a merged, validated profile dict.
 
@@ -527,8 +763,11 @@ def _build_profile(data, source_path):
   Raises
   ------
   libtbx.utils.Sorry
-      When ``system_prompt`` and ``system_prompt_file`` are both set, or
-      when ``system_prompt_file`` cannot be found.
+      When ``system_prompt`` and ``system_prompt_file`` are both set, when
+      ``system_prompt_file`` cannot be found, or when ``claude.sdk_options``
+      sets the effort, an option or flag that is not on the accepted lists
+      (``SDK_OPTIONS_ACCEPTED``, ``EXTRA_ARGS_ACCEPTED``), or one of those
+      with a value that is not of its kind.
   """
   skills = data.get("skills", {}) or {}
   subagents = data.get("subagents", {}) or {}
@@ -536,14 +775,33 @@ def _build_profile(data, source_path):
   # claude_agent backend will consult it; for anthropic profiles it just
   # carries default values so attribute access is always safe.
   claude_data = data.get("claude", {}) or {}
+  written = claude_data.get("sdk_options") or {}
+  if not isinstance(written, dict):
+    # Not shown: whatever it is, it may hold a credential.
+    raise Sorry("Profile %s: claude.sdk_options must be an object of options, "
+                "not a %s" % (source_path, type(written).__name__))
+  # A null option is one not set, and is left out: handed on as None it
+  # stood in the way of every default given by setdefault (the turn cap of
+  # a headless run, a child's share of the session's options). In a profile
+  # based on another, a null leaves the inherited value (_deep_merge).
   claude_opts = ClaudeProfileOptions(
     cli_path=claude_data.get("cli_path"),
-    sdk_options=dict(claude_data.get("sdk_options") or {}))
+    sdk_options=dict((key, value) for key, value in written.items()
+                     if value is not None))
 
   # The portkey subtree is parsed on every load (cheap), but only the
   # portkey backend will consult it; for other backends it just yields
   # None defaults so attribute access on the Profile is always safe.
   portkey_data = data.get("portkey", {}) or {}
+
+  # The model is a name. On claude_agent it becomes a word of the command
+  # line, after --model, where one with a leading dash stood as a flag. An
+  # empty one is a child's profile leaving the model to its parent.
+  model = data["model"]
+  if not (isinstance(model, str)
+          and not model.startswith("-") and model.isprintable()):
+    raise Sorry("Profile %s: model must be a model name, text that does not "
+                "begin with a dash, not %s" % (source_path, _shown(model)))
 
   # Effort: absent or null is "not declared"; anything else must be a level.
   effort = data.get("effort")
@@ -554,15 +812,52 @@ def _build_profile(data, source_path):
   # of them would silently outrank (or, for the env var, override) the one
   # canonical key, so each is refused by name.
   sdk_options = claude_opts.sdk_options
+
+  def keys_of(value):                  # of what is an object; else of nothing
+    return value if isinstance(value, dict) else {}
   for path, present in (
       ("claude.sdk_options.effort", "effort" in sdk_options),
       ("claude.sdk_options.extra_args.effort",
-       "effort" in (sdk_options.get("extra_args") or {})),
+       "effort" in keys_of(sdk_options.get("extra_args"))),
       ("claude.sdk_options.env.CLAUDE_CODE_EFFORT_LEVEL",
-       "CLAUDE_CODE_EFFORT_LEVEL" in (sdk_options.get("env") or {}))):
+       "CLAUDE_CODE_EFFORT_LEVEL" in keys_of(sdk_options.get("env")))):
     if present:
       raise Sorry("Profile %s: %s is not accepted; set the top-level effort "
                   "key instead" % (source_path, path))
+  # The approval callback gets the calls the claude CLI asks a permission for.
+  # Two kinds of call do not get there. Some of the CLI's own built-ins it
+  # permits itself, whatever is set: ones that only read, such as ToolSearch
+  # or a Bash command it takes to be read-only. And a tool that an option
+  # permits ahead of time is not asked about, so the agent sets the options
+  # that could do that after the profile's own. The profile's other options,
+  # and its extra_args, which become flags of the claude command line as
+  # written, are held to the two lists above, and each to values of its kind.
+  # A flag is known by its whole name: one written with an "=" and given a
+  # value besides (--debug=1 mcp) left that value a free-standing word of the
+  # command line.
+  faults = _sdk_option_faults(sdk_options)
+  refused = ["claude.sdk_options.%s" % _written_out(key)
+             for key in sdk_options if key not in SDK_OPTIONS_ACCEPTED]
+  refused += [
+    "claude.sdk_options.extra_args.%s" % _written_out(flag)
+    for flag in keys_of(sdk_options.get("extra_args"))
+    if flag not in EXTRA_ARGS_ACCEPTED]
+  if faults or refused:
+    said = ["; ".join(faults) + "."] if faults else []
+    if refused:
+      said.append(
+        "%s is not accepted. A profile may set these in claude.sdk_options: "
+        "%s; and these flags in its extra_args: %s. Tool approval, settings, "
+        "plugins and the like are set by phenix.agent; use tool_policy to "
+        "allow a tool."
+        % (", ".join(refused), ", ".join(SDK_OPTIONS_ACCEPTED),
+           ", ".join(EXTRA_ARGS_ACCEPTED)))
+    if "claude.sdk_options.max_thinking_tokens" in refused:
+      # The SDK passes over it whenever thinking is set, and the agent
+      # always sets thinking: it never gave a profile its budget.
+      said.append('For a thinking budget set thinking to {"type": "enabled", '
+                  '"budget_tokens": N}.')
+    raise Sorry("Profile %s: %s" % (source_path, " ".join(said)))
 
   # System prompt: inline xor file (file content inlined here if present).
   system_prompt = data.get("system_prompt", "") or ""
@@ -582,10 +877,10 @@ def _build_profile(data, source_path):
     if base not in file_path.parents:
       raise Sorry(
         "Profile %s: system_prompt_file escapes the profile directory: %s"
-        % (source_path, system_prompt_file))
+        % (source_path, _written_out(system_prompt_file, 200)))
     if not file_path.exists():
       raise Sorry("Profile %s: system_prompt_file not found: %s"
-                  % (source_path, file_path))
+                  % (source_path, _written_out(file_path, 400)))
     system_prompt = file_path.read_text(encoding="utf-8")
 
   # A scalar `skills.additional: myskill` (or `disabled: bad`) parses as a

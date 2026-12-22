@@ -1,6 +1,7 @@
 """Sidebar listing of saved conversations."""
 
 from qttbx.qt import QtCore, QtGui, QtWidgets
+from qttbx.widgets.chat.eliding import plain_tooltip
 
 
 # Extra item-data role: True on a row whose conversation is open in another
@@ -175,7 +176,10 @@ class ConversationList(QtWidgets.QWidget):
                      | QtCore.Qt.ItemIsEnabled) & ~QtCore.Qt.ItemIsEditable)
     else:
       if meta is not None:
-        item.setToolTip("%s - %s" % (meta.profile_name, meta.model))
+        # Names out of the project's index file: shown as text, never as
+        # markup, which a tooltip would render, pictures included.
+        item.setToolTip(plain_tooltip(
+          "%s - %s" % (meta.profile_name, meta.model)))
       item.setForeground(self._normal_brush)
       item.setFlags(item.flags() | QtCore.Qt.ItemIsEditable)
 

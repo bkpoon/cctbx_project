@@ -734,6 +734,29 @@ def exercise_list_populate_and_select():
   assert selected == ["id1"], selected
 
 
+def exercise_list_tooltip_shows_stored_names_as_text():
+  """A row's tooltip names the profile and the model, as the index file of
+  the project gives them. A tooltip takes markup for rich text and loads
+  its pictures itself, so a name of ``<img src='/a/local/file'>`` opened
+  that file on a hover. The names are shown as the text they are."""
+  from qttbx.qt import QtGui
+  from qttbx.widgets.chat.conversation_list import ConversationList
+  _qapp()
+  w = ConversationList()
+  ts = now()
+  w.set_conversations([
+    _meta(0),
+    ConversationMeta(id="id1", title="Conv 1",
+                     profile_name="<img src='/no/such/picture.png'>",
+                     model="<b>m</b>", created_at=ts, updated_at=ts)])
+  assert w._list.item(0).toolTip() == "t - m", w._list.item(0).toolTip()
+  tip = w._list.item(1).toolTip()
+  shown = QtGui.QTextDocument()
+  shown.setHtml(tip)
+  assert shown.toPlainText() == (
+    "<img src='/no/such/picture.png'> - <b>m</b>"), (tip, shown.toPlainText())
+
+
 def exercise_list_set_active_marks_one_row_with_checkmark():
   from qttbx.widgets.chat.conversation_list import ConversationList
   _qapp()
@@ -1712,6 +1735,7 @@ def exercise():
   exercise_scroll_up_disengages_follow_synchronously_during_growth()
   exercise_range_change_while_following_snaps_to_new_max()
   exercise_list_populate_and_select()
+  exercise_list_tooltip_shows_stored_names_as_text()
   exercise_list_set_active_marks_one_row_with_checkmark()
   exercise_list_rebuild_preserves_active_checkmark()
   exercise_list_checkmark_is_small_and_gutter_fixed()

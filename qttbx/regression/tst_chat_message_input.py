@@ -89,6 +89,39 @@ def exercise_send_gate_refusal_keeps_the_draft():
   assert w.text() == "" and w._attachments == []
 
 
+def exercise_attachment_chip_shows_the_name_as_text():
+  """A chip names the file it stands for. A QLabel left to decide takes
+  markup for rich text and loads its pictures itself, so a file named
+  ``<img src='/a/local/file'>`` opened that file when the chip was drawn."""
+  import os, shutil, tempfile
+  from qttbx.qt import QtCore, QtGui
+  w = _input()
+  tmp = tempfile.mkdtemp()
+  labels = []
+  try:
+    picture = os.path.join(tmp, "tall.png")
+    image = QtGui.QImage(40, 400, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("red"))
+    assert image.save(picture), picture
+    name = "<img src='%s'>" % picture
+    w.attach_bytes(b"\x89PNG\r\n\x1a\nfake", "image/png", filename=name)
+    labels = [c for c in w._chip_bar.findChildren(QtWidgets.QLabel)
+              if c.text() == name]
+    assert len(labels) == 1, [c.text() for c in
+                              w._chip_bar.findChildren(QtWidgets.QLabel)]
+    assert labels[0].textFormat() == QtCore.Qt.PlainText
+    assert labels[0].sizeHint().height() < 200, labels[0].sizeHint()
+  finally:
+    # Taken down here, not left to the garbage collector: a chip's button
+    # holds the input in a cycle, and collected in the middle of a later
+    # exercise's QApplication.setPalette the widgets went from under Qt.
+    del labels
+    w.close()
+    w.deleteLater()
+    QtWidgets.QApplication.processEvents()
+    shutil.rmtree(tmp)
+
+
 def exercise_attach_bytes_appears_in_send_payload():
   from qttbx.widgets.chat.message_input import MessageInput
   app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
@@ -821,6 +854,7 @@ def exercise():
   exercise_empty_send_is_no_op()
   exercise_set_busy_toggles_to_stop()
   exercise_send_gate_refusal_keeps_the_draft()
+  exercise_attachment_chip_shows_the_name_as_text()
   exercise_attach_bytes_appears_in_send_payload()
   exercise_unsupported_mime_is_dropped_with_warning()
   exercise_oversized_image_is_resampled()
