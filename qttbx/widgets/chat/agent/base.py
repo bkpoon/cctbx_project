@@ -32,7 +32,8 @@ older event that leaves it unset. An *error* is an ``AgentError``.
    terminal; ``error`` keeps the message), ``no_terminal_event`` (a response
    ended with neither), ``crashed`` (an exception escaped the session; a tool
    that raises is not a crash, it is answered as an error result) and
-   ``abandoned`` (the driver gave up on a worker that had not returned).
+   ``abandoned`` (the driver gave up on a worker that had not returned, or
+   the turn is a child's and its parent closed first).
    ``driver_cancel`` holds the driver's reason when it asked for a cancel,
    ``late_error`` an error that followed a clean terminal, ``rounds`` the
    number of model responses used.
@@ -49,6 +50,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from qttbx.widgets.chat.agent.profile import DEFAULT_EFFORT
+from qttbx.widgets.chat.agent.turn import slot_for
 
 
 @dataclass
@@ -163,6 +165,18 @@ class Agent(AttachmentScope, ABC):
   #: carries both. Backends map it onto their own request field.
   effort = DEFAULT_EFFORT
 
+  #: How long this agent's worker may take to return once its turn is stopped,
+  #: in seconds, before the turn counts as one that is still stopping. No
+  #: promise that it has returned by then. This is the value of the API
+  #: backends, whose waits end on the cancel: the longest that is left is the
+  #: grace a tool call has to end (``mcp_client.CANCEL_GRACE_SECONDS``). On
+  #: Portkey the cancel does not reach a request, and a worker that waits for
+  #: one can take longer than this. An agent whose own waits add up to more
+  #: states its own value. The turn's sub-agents are not in it, since they have
+  #: agents of their own: read it through :func:`cancel_drain_seconds_of`,
+  #: which counts those too.
+  cancel_drain_seconds = 5.0
+
   @abstractmethod
   def stream_turn(self, conversation, tools, cancel):
     """Yield ``AgentEvent`` instances as the agent processes one API call.
@@ -179,7 +193,10 @@ class Agent(AttachmentScope, ABC):
     tools : list of ToolSpec
         Tools the registry has surfaced for this turn.
     cancel : CancelToken
-        Polled between events; honor it to abort cleanly.
+        Looked at between events; honor it to abort cleanly. A wait in between
+        has to end on it as well: by waiting on the token
+        (``CancelToken.wait``), or through a cancel hook of the turn
+        (``Turn.on_cancel``) that ends what the wait is for.
     """
 
   @abstractmethod
@@ -594,9 +611,11 @@ class HttpClientAgent(Agent):
   def _rebuild_client(self, key):
     """Construct a fresh provider client for ``key``.
 
-    Default: call the stored ``self._client_factory`` with ``_client_kwargs``.
-    Gemini overrides this because its google-genai client isn't
-    ``factory(**kwargs)``-shaped.
+    Default: call the stored ``self._client_factory`` with ``_client_kwargs``,
+    which is all that a Portkey client needs. The Anthropic, OpenAI and Gemini
+    agents override this to give their client an HTTP transport that a cancel
+    can reach. Gemini's google-genai client isn't ``factory(**kwargs)``-shaped
+    either.
     """
     return self._client_factory(**self._client_kwargs(key))
 
@@ -622,6 +641,42 @@ class HttpClientAgent(Agent):
     provider-specific client kwargs such as ``virtual_key`` / ``config``.
     """
     return {}
+
+
+def cancel_drain_seconds_of(agent):
+  """How long ``agent``'s worker may take to return if its turn is stopped now,
+  or was already.
+
+  On an API backend it returns when the turn's sub-agents have, which can be on
+  an agent with a longer time than its own. So this is the largest of the
+  figures of ``agent`` and of the agents that are at work for the open children
+  of the turn it runs, at any depth (``Turn.agents_of_open_children``). The
+  answer changes when a child begins or ends its work. For an agent that runs no
+  turn, or a turn with no such child, it is the agent's own.
+
+  ``claude_agent`` waits for a sub-agent for five seconds at most and then
+  leaves it behind. That wait is in its own figure, and no agent states a larger
+  one, so the largest is right for it as well.
+
+  A free function for the reason :func:`note_context_tokens` gives: an agent
+  need not derive from :class:`Agent`.
+
+  Parameters
+  ----------
+  agent : object
+
+  Returns
+  -------
+  float
+      In seconds. The figure of an agent is its ``cancel_drain_seconds``; that
+      of :class:`Agent` for an object that has none.
+  """
+  turn = slot_for(agent).turn
+  agents = [agent]
+  if turn is not None:
+    agents.extend(turn.agents_of_open_children())
+  return max(getattr(each, "cancel_drain_seconds", Agent.cancel_drain_seconds)
+             for each in agents)
 
 
 def note_context_tokens(agent, measured):

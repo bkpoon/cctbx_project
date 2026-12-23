@@ -145,19 +145,9 @@ def exercise_call_tool_failure_returns_error_result():
 
 
 def exercise_cancelled_tool_names_cancellation_in_error():
-  """[F6] A cancelled tool call must surface an error_result whose message NAMES
-  the cancellation -- not an empty 'Tool call failed: '. In the cancel branch of
-  _async_call, `await task` raises asyncio.CancelledError, which on py3.8+ is a
-  BaseException and so slips past a bare `except Exception`; the intended
-  `raise Sorry("Cancelled")` was dead code, and the cancellation surfaced to
-  call_tool as an empty-message concurrent.futures.CancelledError -> error_result
-  'Tool call failed: '. Catching asyncio.CancelledError first makes the
-  Sorry("Cancelled") reachable, so the message names the cause.
-
-  Revert-proof: with the bare `except Exception` (no asyncio.CancelledError
-  branch), the result message is 'Tool call failed: ' with no cause and the
-  'cancel' substring assert fails. The fix does not touch
-  KeyboardInterrupt/SystemExit (neither is an asyncio.CancelledError)."""
+  """A cancelled tool call must surface an error_result whose message NAMES
+  the cancellation -- not an empty 'Tool call failed: ', which is what an
+  asyncio.CancelledError with no text of its own would leave of it."""
   tmp = tempfile.mkdtemp()
   try:
     conn = _conn(tmp, _build_app())
@@ -666,8 +656,8 @@ def exercise_effective_timeout_widens_for_wait_s():
   assert _effective_timeout({"wait_s": 900.0}, 60.0) == 930.0
   assert _effective_timeout({"wait_s": 60}, 60.0) == 90.0
   # Adversarial / absurd values must not yield a non-finite or astronomical
-  # timeout -- that overflows concurrent.futures.Future.result(timeout=...)
-  # and orphans the in-flight poll task. They must degrade to a bounded value.
+  # timeout, with which a call to a server that does not answer would hold its
+  # worker until the user stops the turn. They must degrade to a bounded value.
   import math
   assert _effective_timeout({"wait_s": float("inf")}, 60.0) == 60.0
   assert _effective_timeout({"wait_s": "inf"}, 60.0) == 60.0
@@ -686,11 +676,11 @@ def exercise_call_tool_widens_timeout_for_wait_s_longpoll():
   try:
     conn = _conn(tmp, _build_app())
     conn.start()
-    real_run_async = conn._run_async
+    real_wait = conn._wait_for_call
     try:
       seen = {}
 
-      def _spy(coro, timeout=60.0):
+      def _spy(call, coro, timeout):
         seen["outer"] = timeout
         coro.close()                       # don't actually dispatch the call
         raw = type("_Raw", (), {})()
@@ -698,7 +688,7 @@ def exercise_call_tool_widens_timeout_for_wait_s_longpoll():
         raw.content = []
         return raw
 
-      conn._run_async = _spy
+      conn._wait_for_call = _spy
       # wait_s=900 -> effective 930 -> outer guard 930 + 30 = 960.
       conn.call_tool("phenix_get_status",
                      {"job_id": "j", "wait_s": 900}, cancel=CancelToken())
@@ -708,7 +698,7 @@ def exercise_call_tool_widens_timeout_for_wait_s_longpoll():
       conn.call_tool("echo", {"message": "hi"}, cancel=CancelToken())
       assert seen["outer"] == 90.0, seen
     finally:
-      conn._run_async = real_run_async     # restore before stop()
+      conn._wait_for_call = real_wait
       conn.stop()
   finally:
     shutil.rmtree(tmp)

@@ -8,11 +8,12 @@ called; ``click_send`` emits ``stop`` in that mode. Attachments are
 added via ``attach_bytes`` (also fed by drag-drop, Ctrl/Cmd+V paste,
 or the ``@`` attach button) and travel with the next ``send`` signal
 as a ``list[dict]`` of ``{"bytes": bytes, "mime": str, "filename":
-str}``. ``auto_approve_changed`` carries the auto-approve toggle's
-checked state; ``effort_changed`` carries the Effort combo's new level
-(a user change only; ``set_effort`` selects silently); ``save_chat`` is
-a parameterless signal the chat window listens to so it can prompt for
-a destination and write the markdown export.
+str}``, unless ``clear`` drops them with the text before that.
+``auto_approve_changed`` carries the auto-approve toggle's checked state;
+``effort_changed`` carries the Effort combo's new level (a user change
+only; ``set_effort`` selects silently); ``save_chat`` is a parameterless
+signal the chat window listens to so it can prompt for a destination and
+write the markdown export.
 """
 
 from qttbx.qt import QtCore, QtGui, QtWidgets, QAction
@@ -111,7 +112,8 @@ class MessageInput(QtWidgets.QWidget):
     # Up/Down input history. The recall list is supplied per conversation
     # by the chat window (set_history) and appended to on every send.
     # _history_index is None while editing live text, else an index into
-    # _history while navigating; _history_draft preserves the live text so
+    # _history while navigating (one past its end if the list was replaced
+    # meanwhile: set_history); _history_draft preserves the live text so
     # Down can restore it past the newest entry.
     self._history = []
     self._history_index = None
@@ -228,11 +230,14 @@ class MessageInput(QtWidgets.QWidget):
     self._edit.setPlainText(value)
 
   def clear(self):                                       # noqa: A003
+    """Empty the composer: the text, and the attachments that wait with it."""
     self._edit.clear()
+    self._attachments = []
+    self._refresh_chip_bar()
 
   # ---- input history (Up / Down recall) ------------------------------------
 
-  def set_history(self, texts):
+  def set_history(self, texts, keep_draft=False):
     """Replace the Up/Down recall list and reset navigation.
 
     Called by the chat window when a conversation is loaded or switched,
@@ -244,8 +249,16 @@ class MessageInput(QtWidgets.QWidget):
     texts : iterable of str
         Previously-sent input texts, oldest first. Empty or
         whitespace-only entries are dropped.
+    keep_draft : bool, optional
+        The user goes on with what is in the composer, and a draft that Up has
+        put aside stays as well. What is on the screen then comes after the
+        newest entry of the new list: Up goes to that one, and Down brings the
+        draft back.
     """
     self._history = [t for t in texts if t and t.strip()]
+    if keep_draft and self._history_index is not None:
+      self._history_index = len(self._history)
+      return
     self._history_index = None
     self._history_draft = ""
 

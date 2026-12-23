@@ -20,10 +20,11 @@ import concurrent.futures
 class ApprovalCoordinator:
   """Routes tool approvals to the turn that is attached.
 
-  A session attaches each turn it runs. A turn is ended by whoever made it,
-  and never from here. Until the first ``attach`` there is nowhere to file a
-  request, and the coordinator answers as it does on a turn that is over: a
-  new request is refused, and none is known.
+  A session attaches each turn it runs. A turn is ended by whoever made it, or
+  with the turn that launched it, and never from here. Until the first
+  ``attach`` there is nowhere to file a request, and the coordinator answers
+  as it does on a turn that is over: a new request is refused, and none is
+  known.
   """
 
   def __init__(self):
@@ -55,8 +56,7 @@ class ApprovalCoordinator:
         The request to surface; ``req.request_id`` identifies it.
     emit : callable
         ``emit(req)`` pushes the request toward the UI (the session passes its
-        turn's ``emit``; claude_agent passes its per-turn event queue's
-        ``put``).
+        turn's ``emit``; claude_agent passes its turn state's ``emit``).
     tool_name : str, optional
         What ``tool_name_of`` is to answer for this request. Not given by a
         backend that records its remembered choices itself.

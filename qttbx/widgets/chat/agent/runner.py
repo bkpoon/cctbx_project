@@ -12,13 +12,15 @@ questions wait on the turn itself. So Stop is a cancel request on the turn, and
 an event or a click that comes after the turn is over is dropped there.
 """
 
+import functools
+import math
 import sys
 import threading
-import time
 import traceback
 
 from qttbx.qt import QtCore
 
+from qttbx.widgets.chat.agent.deadline import SAVE_SECONDS, ExitDeadline
 from qttbx.widgets.chat.agent.errors import AgentError
 from qttbx.widgets.chat.agent.events import (
   AskUserQuestionRequested, ImageEmitted, ServerToolResult,
@@ -27,45 +29,48 @@ from qttbx.widgets.chat.agent.events import (
   ToolUseRequested, TurnDone)
 from qttbx.widgets.chat.agent.tools import ToolApprovalRequest
 from qttbx.widgets.chat.agent.turn import (
-  FAILED, KIND_ABANDONED, KIND_CRASHED, SETTLED, TurnOutcome, slot_for)
+  CLOSED, FAILED, KIND_ABANDONED, KIND_CRASHED, SETTLED, TurnOutcome, slot_for)
 
+
+# What a late worker has to end its turn once that was told to hurry, in
+# seconds, if it only waited for the turn's sub-agents, or if the deadline was
+# shortened (QtAgentRunner.shutdown).
+_TOLD_SECONDS = 1.0
 
 # Threads whose worker had not returned when their runner was shut down, kept
 # with their workers until they finish: a QThread destroyed while it is still
 # running aborts the process.
 _left_running = []
 
-# The longest single call of a wait in ``shutdown``, in milliseconds. Python
-# raises an interrupt (Ctrl-C) between two calls: ``QThread.wait`` returns
-# first, and so does the join of a thread on Windows.
-_WAIT_STEP_MS = 100
+
+def qt_threads_running():
+  """How many threads still run that the end of the program would stumble over:
+  those of the workers that a shutdown left, for which Qt aborts it, and those
+  of Qt's thread pool, which it waits for, however long.
+
+  Returns
+  -------
+  int
+  """
+  return (sum(thread.isRunning() for thread, _worker in list(_left_running))
+          + QtCore.QThreadPool.globalInstance().activeThreadCount())
 
 
-def _wait(step, left_ms):
-  """Wait, in short steps, until what is waited for has come or no time is
-  left.
-
-  Parameters
-  ----------
-  step : callable
-      ``step(ms)`` waits for at most ``ms`` milliseconds and returns whether
-      it has come. Called at least once, with 0 if there is no time.
-  left_ms : callable
-      ``left_ms()`` is the time that is left, in milliseconds.
+def _interrupt_of(step, *args, **kwargs):
+  """Make a step of a shutdown, ``step(*args, **kwargs)``.
 
   Returns
   -------
   BaseException or None
-      What was raised in the wait and ended it: the ``KeyboardInterrupt`` of a
-      Ctrl-C. The caller raises it once it has done the rest of its work.
+      What was raised in it and ended it. In a wait that is the
+      ``KeyboardInterrupt`` of a Ctrl-C, which the caller raises once it has
+      done the rest of its work.
   """
   try:
-    while True:
-      left = left_ms()
-      if step(min(left, _WAIT_STEP_MS)) or not left:
-        return None
+    step(*args, **kwargs)
   except BaseException as exc:
     return exc
+  return None
 
 
 def say_at_close(meta, what, log):
@@ -95,13 +100,18 @@ def say_at_close(meta, what, log):
 
 def _settle(turn, meta, log):
   """Settle the turn of a runner that is being shut down, on a thread of its
-  own, and say so if the commit of a turn that was given up on failed.
+  own, and say so if the commit of a turn that was given up on failed, or if
+  the turn could not be closed, and so has nothing to commit.
 
   Any other turn was committed by its worker, and the window that closes looks
   at the result."""
-  if turn.settle() == FAILED and turn.outcome.kind == KIND_ABANDONED:
-    say_at_close(meta, "the last turn was not saved: %s" % turn.settle_error,
-                 log)
+  try:
+    result, error = turn.settle(), turn.settle_error
+  except BaseException as exc:           # no failed save: this cut it short
+    result, error = FAILED, repr(exc)
+  if result == FAILED and (turn.outcome is None
+                           or turn.outcome.kind == KIND_ABANDONED):
+    say_at_close(meta, "the last turn was not saved: %s" % error, log)
 
 
 class _Worker(QtCore.QObject):
@@ -265,6 +275,9 @@ class QtAgentRunner(QtCore.QObject):
     # Set when the current (or last) turn's worker has returned; None until a
     # turn has been started. See wait_for_idle.
     self._worker_done = None
+    # From a shutdown to the next start of a turn: what is still queued from the
+    # worker does nothing (_dispatch_event, _on_worker_finished).
+    self._down = False
 
   # ---- public API ----------------------------------------------------------
 
@@ -298,6 +311,7 @@ class QtAgentRunner(QtCore.QObject):
     """
     if self.is_busy() or not self.agent_ready():
       return False
+    self._down = False
     self._worker_done = threading.Event()         # a fresh one for each turn
     self._worker = _Worker(self.session, user_message, self._worker_done)
     # Its events go through the worker's signal, queued to the GUI thread. The
@@ -312,7 +326,7 @@ class QtAgentRunner(QtCore.QObject):
     self._thread.start()
     return True
 
-  def cancel(self):
+  def cancel(self, reason="stop"):
     """Cancel the in-flight turn.
 
     Asks the turn for a cancel, which sets its token, wakes a worker that
@@ -322,9 +336,19 @@ class QtAgentRunner(QtCore.QObject):
     (``Turn.take_disposition``), and changes nothing after that. The next turn
     is never affected. No-op before the first turn. Must be called from the
     GUI thread.
+
+    Parameters
+    ----------
+    reason : str, optional
+        Why, for the record: the turn keeps each reason that comes before it
+        closes (``Turn.cancel_reasons``), and its outcome the first one.
+        ``"stop"`` is the Stop button, and ``"close"`` a caller that shuts the
+        runner down next, also after a Stop that has not ended the turn yet.
+        The turn winds down in the same way for each, and none promises that
+        it ends within ``shutdown``'s timeout.
     """
     if self._turn is not None:
-      self._turn.request_cancel("stop")
+      self._turn.request_cancel(reason)
 
   def submit_approval(self, response):
     """Route a ``ToolApprovalResponse`` from the GUI to whoever asked.
@@ -408,9 +432,10 @@ class QtAgentRunner(QtCore.QObject):
     the GUI thread: the slot that quits the thread's event loop is queued to
     the thread that is blocked in the wait, so every call ran out its timeout.
 
-    The chat window's teardown does not call this; it calls ``shutdown``,
-    which also joins the thread. This is for a caller that only needs the
-    turn to be over, such as a test.
+    The chat window's teardown does not wait here; it calls ``shutdown``,
+    which also joins the thread. This is for a caller that only needs to know
+    whether the turn is over, such as the window after a Stop, which asks with
+    no time.
 
     Parameters
     ----------
@@ -428,7 +453,7 @@ class QtAgentRunner(QtCore.QObject):
       return True
     return done.wait(timeout_ms / 1000.0)
 
-  def shutdown(self, timeout_ms=2000, deadline_ms=None):
+  def shutdown(self, timeout_ms=2000, deadline=None):
     """Synchronously stop the worker thread from the GUI thread, and close
     out its turn.
 
@@ -448,88 +473,135 @@ class QtAgentRunner(QtCore.QObject):
     - *Still in the commit.* The outcome is frozen, so there is nothing to
       abandon. The close is recorded as a veto, and the commit is waited for
       until the deadline and then left behind.
-    - *Still in* ``run_turn``. The turn is abandoned, which closes it with
-      what had arrived, and that is committed -- off this thread, and waited
-      for until the same deadline. If the commit fails, the session log and
-      stderr say so, also when that is after this has returned.
+    - *Still in* ``run_turn``. If all that it waits for are the turn's
+      sub-agents, it is told to end the turn without them (``Turn.hurry``), and
+      has a second for that: a turn that ends by itself keeps what one that is
+      given up on loses, such as the session of ``claude_agent``. If the
+      deadline was shortened (below), it is told as well and has that second
+      whatever it waits for. If it does not end the turn, or has had all of its
+      time and waits for anything else, the turn is abandoned, which closes it
+      with what had arrived, and that is committed -- off this thread, and
+      waited for until the same deadline. If the commit fails, the session log
+      and stderr say so, also when that is after this has returned.
 
     A turn whose state is still ``closed`` when this returns has a commit that
-    was left behind.
+    was left behind. The wait for it is a stage of the deadline, and is listed
+    by ``stages_left_behind`` (``agent/deadline.py``) for as long as the commit
+    is not done.
 
     If closing the turn raises -- one of its children did not close -- the
-    error is said in the same way and all of the above is done.
+    error is said in the same way and all of the above is done. If it is cut
+    short by an interrupt before the turn is closed, it is done once more.
 
     A thread whose worker has not returned is not destroyed (that would
     abort the process); it is kept until it finishes.
 
-    An interrupt (Ctrl-C) that arrives in one of the waits ends that wait, as
-    if its time had run out, and is raised at the end, when all of the above is
-    done: the turn is closed, its commit made or left behind, and the runner
-    is down, as after a call that returns.
+    The caller can have events processed in the waits
+    (``ExitDeadline.between``). From the call on, what the worker has sent does
+    nothing: its events and its completion are dropped as they are delivered.
+
+    The deadline can be shortened (``ExitDeadline.shorten``), by the handler of
+    a Ctrl-C for one, also before this is called. That takes the worker's time
+    off, whatever ``timeout_ms`` says, but for the second above, which comes out
+    of what is left. The rest is for what follows.
+
+    Where a Ctrl-C raises an interrupt instead, one that arrives in one of the
+    waits ends that wait, as if its time had run out, and is raised at the end,
+    when all of the above is done: the turn is closed, its commit made or left
+    behind, and the runner is down, as after a call that returns. That does not
+    hold for one that arrives between two waits, or as the one for the commit
+    begins. It can end this half way, with the turn still open, or closed with
+    no commit begun. If it comes just after the turn's state has become
+    ``closed``, this goes on, but the commit never begins (``Turn.settle`` waits
+    for good), and the worker does not return either. One that comes while the
+    turn's snapshot is taken closes the turn with it as the snapshot's error:
+    the commit fails, and it is said and not raised. A program that is not to
+    lose a turn needs a handler that raises nothing.
 
     Parameters
     ----------
     timeout_ms : int, optional
         How long the worker has to return before its turn, if it has not
-        closed that by then, is abandoned.
-    deadline_ms : int, optional
-        How long this may take in all, counted from the call, with the turn's
-        commit. Twice ``timeout_ms`` if it is not given.
+        closed that by then, is abandoned, at once or a second later.
+    deadline : ExitDeadline, optional
+        What bounds all of this, with the turn's commit, which has
+        ``SAVE_SECONDS`` in any case. If it is not given, twice ``timeout_ms``
+        from now.
 
     Raises
     ------
     KeyboardInterrupt
-        If one arrived in a wait; the last one, if there were several.
+        If one arrived in a wait, or as the turn was closed and before it was;
+        the last one, if there were several. One that arrives as the children of
+        a turn that is closed are closed is said like an error of theirs.
     """
     thread = self._thread
     if thread is None:
       return
-    began = time.monotonic()
-    if deadline_ms is None:
-      deadline_ms = 2 * timeout_ms
+    if deadline is None:
+      deadline = ExitDeadline(2 * timeout_ms / 1000.0)
 
-    def left_ms(bound=deadline_ms):
-      return max(0, int(bound - 1000 * (time.monotonic() - began)))
+    self._down = True
+
+    def joined(seconds):
+      return thread.wait(math.ceil(1000 * seconds))
+
+    def joined_or_late(step):
+      return joined(step) or deadline.shortened
 
     worker = self._worker
     turn = self._turn
     thread.quit()               # ask the thread's exec() loop to exit
     # Then join it (bounded).
-    interrupt = _wait(thread.wait,
-                      lambda: left_ms(min(timeout_ms, deadline_ms)))
+    interrupt = _interrupt_of(
+      deadline.wait, joined_or_late, timeout_ms / 1000.0)
+    if turn is not None and turn.state not in (CLOSED, SETTLED):
+      # The worker is late. Asked once: a wait that was told takes itself off,
+      # and a second call would find none. One whose time was taken off need not
+      # be in that wait just now: it can get to it in its second, which ends it
+      # then at once, or have only just left it. Nothing is told if the call is
+      # cut short.
+      told = []
+      interrupt = _interrupt_of(lambda: told.append(turn.hurry())) or interrupt
+      if told and (told[0] or deadline.shortened):
+        interrupt = _interrupt_of(
+          deadline.wait, joined, _TOLD_SECONDS) or interrupt
     if turn is not None:
       meta, log = self.session.conv.meta, self.session.log
       # One call covers the three cases: a turn the worker has closed keeps
       # its frozen outcome and takes the close as a veto; one it has not is
       # closed here, as abandoned.
-      try:
-        turn.abandon("close")
-      except BaseException as exc:
-        # The turn is closed by then and can be settled. An interrupt is no
-        # reason to lose it either.
-        said = str(exc) if isinstance(exc, Exception) else ""
+      for _ in range(2):
+        failed = _interrupt_of(turn.abandon, "close")
+        if turn.state in (CLOSED, SETTLED):
+          break
+        # Cut short before that. An interrupt is no reason to lose the turn.
+        if isinstance(failed, KeyboardInterrupt):
+          interrupt = failed
+      if failed is not None:
+        # The turn is closed, but for one that was cut short both times. That
+        # has nothing to commit, and _settle says so. A closed one can be
+        # settled, unless an interrupt came just after its state had changed:
+        # settle then waits for good (Turn._close).
+        said = str(failed) if isinstance(failed, Exception) else ""
         say_at_close(meta, "closing the last turn failed: %s"
-                     % (said or repr(exc)), log)
+                     % (said or repr(failed)), log)
       if turn.state != SETTLED or turn.outcome.kind == KIND_ABANDONED:
         # The commit -- the worker's own, still in progress, or the one an
         # abandoned turn still needs -- is not made on this thread, and is
-        # waited for until the deadline. An abandoned turn that is settled
-        # already (its worker has just returned) still has its result looked
-        # at.
-        settling = threading.Thread(target=_settle, args=(turn, meta, log),
-                                    daemon=True, name="chat-settle")
-        settling.start()
-
-        def settled(ms):
-          settling.join(ms / 1000.0)
-          return not settling.is_alive()
-
-        interrupt = _wait(settled, left_ms) or interrupt
+        # waited for until the deadline, and for a moment also if that has
+        # passed: events that were processed in the wait before can have used up
+        # the time. An abandoned turn that is settled already (its worker has
+        # just returned) still has its result looked at.
+        settling = deadline.prepare("saving the turn", functools.partial(
+          _settle, turn, meta, log))
+        interrupt = _interrupt_of(
+          settling.wait, at_least=SAVE_SECONDS) or interrupt
       if turn.state == SETTLED and turn.outcome.kind != KIND_ABANDONED:
         # The worker closed its turn and the commit is done: it has nothing
         # left to do but return. Its thread is to be down when the program
         # ends, not a moment later.
-        interrupt = _wait(thread.wait, left_ms) or interrupt
+        interrupt = _interrupt_of(deadline.wait, joined) or interrupt
     if thread.isRunning():
       kept = (thread, worker)
       _left_running.append(kept)
@@ -554,6 +626,8 @@ class QtAgentRunner(QtCore.QObject):
   # ---- event routing -------------------------------------------------------
 
   def _dispatch_event(self, ev):
+    if self._down:
+      return
     if isinstance(ev, TextDelta):
       self.text_delta.emit(ev.text)
     elif isinstance(ev, Thinking):
@@ -585,12 +659,12 @@ class QtAgentRunner(QtCore.QObject):
     Runs on the GUI thread when the turn's worker emits ``finished``. The next
     turn cannot start until this slot clears ``is_busy()``.
 
-    A completion that arrives after ``shutdown`` has already torn its worker
-    down -- or from an earlier worker than the one in flight -- changes
+    A completion that arrives while ``shutdown`` tears its worker down, or after
+    that -- or from an earlier worker than the one in flight -- changes
     nothing and announces nothing.
     """
     sender = self.sender()
-    if self._worker is None or (
+    if self._down or self._worker is None or (
         sender is not None and sender is not self._worker):
       return
     if self._thread is not None:
