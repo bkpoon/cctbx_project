@@ -2,9 +2,9 @@
 
 ``CancelToken`` is a thread-safe flag the GUI sets when the user clicks
 Stop. The ``AgentSession`` checks it between events, API calls, and
-tool dispatches. ``TurnCancelled`` is raised when a cancel wakes a worker
-that is waiting on the user: for a tool approval, whose future the turn
-cancels, or for an answer to a question.
+tool dispatches. ``TurnCancelled`` is raised where a cancel ends something
+that has no result to return: a wait on the user, the build of a sub-agent, a
+sub-agent whose parent's turn is over.
 """
 
 import threading
@@ -105,8 +105,18 @@ class CancelToken:
 
 
 class TurnCancelled(Exception):
-  """Raised when a cancel ends the wait for an approval or an answer.
+  """Raised when a cancel ends something that has no result to return.
 
-  Raised by ``AgentSession._await_approval`` and ``_await_question_answer``,
-  and caught in ``_dispatch_and_build_results`` to end the turn cleanly.
+  - The wait for an approval or an answer: ``AgentSession._await_approval``
+    and ``_await_question_answer``, when the turn cancels what they wait on.
+  - The build of a sub-agent: the ``build_child`` factory, when it finds the
+    child's turn cancelled. What it had opened is released on a thread of
+    that turn, which may still be at it when this reaches the caller.
+  - ``subagent.run_child``, for a child whose parent's turn is over: its
+    result is dropped. A child that was only cancelled returns its partial
+    record.
+
+  ``AgentSession._dispatch_and_build_results`` catches it, answers the tool
+  call as cancelled and lets the turn end cleanly. The SDK-backed agent does
+  the same in the body of its ``run_subagent`` tool.
   """

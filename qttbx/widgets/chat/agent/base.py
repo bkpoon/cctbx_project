@@ -32,7 +32,8 @@ older event that leaves it unset. An *error* is an ``AgentError``.
    terminal; ``error`` keeps the message), ``no_terminal_event`` (a response
    ended with neither), ``crashed`` (an exception escaped the session; a tool
    that raises is not a crash, it is answered as an error result) and
-   ``abandoned`` (the driver gave up on a worker that had not returned).
+   ``abandoned`` (the driver gave up on a worker that had not returned, or
+   the turn is a child's and its parent closed first).
    ``driver_cancel`` holds the driver's reason when it asked for a cancel,
    ``late_error`` an error that followed a clean terminal, ``rounds`` the
    number of model responses used.

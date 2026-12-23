@@ -6,6 +6,7 @@ made, settled and released for it; a driver that made the turn settles it
 itself. The session states how the turn ended on ``Turn.outcome``.
 """
 
+import dataclasses
 import errno
 import io
 import json
@@ -39,10 +40,8 @@ from qttbx.widgets.chat.agent.tools import (
 from qttbx.widgets.chat.agent.turn import (
   CANCELLING, CLOSED, COMMITTED, FAILED, KIND_ABANDONED, KIND_CANCELLED,
   KIND_CRASHED, KIND_FINISHED, KIND_NO_TERMINAL_EVENT, KIND_PROVIDER_ERROR,
-  KIND_TURN_CAP, NOT_APPLICABLE, RUNNING, SETTLED, slot_for,
-  undrained_turns)
-
-_IMAGE = ImageEmitted(id="i1", mime="image/png", data=b"the bytes")
+  KIND_TURN_CAP, NOT_APPLICABLE, RUNNING, SETTLED, Turn, TurnOutcome,
+  slot_for, undrained_turns)
 
 
 class _Scripted(Agent):
@@ -167,6 +166,38 @@ def _fails(exc):
   return fail
 
 
+def exercise_a_close_that_raises_still_settles_the_turn_run_turn_made():
+  """The close of a child of the turn fails. The caller of ``run_turn`` gets
+  that error, whichever it is; the turn is over all the same, its reply is
+  saved, and the agent takes the next one."""
+  for failed in (RuntimeError("no snapshot"), KeyboardInterrupt()):
+    def launch():
+      child = Turn(session.conv.meta.id, parent=session.turn)
+      child.bind(snapshot=_fails(failed))
+
+    session, tmp = _session([[launch] + _ANSWER, _ANSWER])
+    try:
+      try:
+        session.run_turn(_user())
+      except BaseException as e:
+        assert e is failed, repr(e)
+      else:
+        raise AssertionError("nobody hears of the child")
+      turn = session.turn
+      assert turn.state == SETTLED, (repr(failed), turn.state)
+      assert turn.settle_result == COMMITTED, turn.settle_error
+      assert slot_for(session.agent).ready(), "the agent takes no more turns"
+      assert _texts(session.storage.load(session.conv.meta.id)) == [
+        ("user", "hi"), ("assistant", "answer")]
+      session.run_turn(_user("again"))
+      assert session.turn is not turn and session.turn.state == SETTLED
+      assert _texts(session.storage.load(session.conv.meta.id)) == [
+        ("user", "hi"), ("assistant", "answer"),
+        ("user", "again"), ("assistant", "answer")]
+    finally:
+      shutil.rmtree(tmp)
+
+
 def exercise_a_turn_whose_own_snapshot_fails_is_settled_as_failed():
   """The caller gets that failure and not a complaint about the settling. The
   turn is over: its commit failed, which the log says, the turn is drained,
@@ -191,6 +222,7 @@ def exercise_a_turn_whose_own_snapshot_fails_is_settled_as_failed():
     assert (turn.settle_result, turn.settle_error) == (
       FAILED, "no snapshot"), (turn.settle_result, turn.settle_error)
     assert "final save failed: no snapshot" in log.getvalue(), log.getvalue()
+    assert slot.turn is None, "the slot still names the turn"
     assert turn.drained and turn not in undrained_turns(), (
       "its worker is still waited for")
     session.run_turn(_user("again"))
@@ -229,6 +261,31 @@ def exercise_a_driver_whose_turn_has_no_snapshot_gets_its_agent_back():
     assert _texts(session.storage.load(session.conv.meta.id)) == [
       ("user", "hi"), ("assistant", "answer"),
       ("user", "again"), ("assistant", "answer")]
+  finally:
+    shutil.rmtree(tmp)
+
+
+def exercise_a_failed_save_that_cannot_be_logged_gives_the_agent_back():
+  """The log can be closed by then. What it raises reaches the caller, and
+  the next turn runs."""
+  log = io.StringIO()
+  session, tmp = _session([_ANSWER, _ANSWER], log=log)
+  real = session.storage.save_snapshot
+  session.storage.save_snapshot = _fails(OSError("disk full"))
+  log.close()
+  try:
+    try:
+      session.run_turn(_user())
+    except ValueError as e:
+      assert "closed file" in str(e), e
+    else:
+      raise AssertionError("the log was not written to")
+    finally:
+      session.storage.save_snapshot = real
+    assert session.turn.settle_result == FAILED, session.turn.settle_result
+    assert slot_for(session.agent).ready(), "the agent takes no more turns"
+    session.run_turn(_user("again"))
+    assert session.turn.settle_result == COMMITTED
   finally:
     shutil.rmtree(tmp)
 
@@ -1034,6 +1091,245 @@ def exercise_a_turn_closed_before_its_worker_starts_changes_nothing():
     shutil.rmtree(tmp)
 
 
+class _Asked(_Scripted):
+  """Counts the calls of ``stream_turn`` itself, iterated or not."""
+
+  def __init__(self, scripts):
+    super().__init__(scripts)
+    self.asked = 0
+
+  def stream_turn(self, conversation, tools, cancel):
+    self.asked += 1
+    return super().stream_turn(conversation, tools, cancel)
+
+
+_IMAGE = ImageEmitted(id="i1", mime="image/png", data=b"the bytes")
+
+
+def _written(session):
+  """The names of the calls that write to the session's storage, as they are
+  made from now on."""
+  calls = []
+
+  def spy(name):
+    real = getattr(session.storage, name)
+
+    def spied(*args, **kwds):
+      calls.append(name)
+      return real(*args, **kwds)
+
+    setattr(session.storage, name, spied)
+
+  for name in ("store_attachment", "save_snapshot", "save"):
+    spy(name)
+  return calls
+
+
+def exercise_a_turn_closed_before_the_call_is_not_run():
+  """However it was closed, and whatever the session's depth: the agent is
+  not asked, nothing is published, the outcome stays, and the caller gets an
+  empty message that says cancelled."""
+  def by_its_parent(session):
+    turn = session.bind_turn(Turn("c_parent", parent=Turn("c_parent")))
+    turn.parent.close(TurnOutcome(kind=KIND_FINISHED, finish=CLEAN))
+    return turn
+
+  def before_it_was_bound(session):
+    parent = Turn("c_parent")
+    parent.close(TurnOutcome(kind=KIND_FINISHED, finish=CLEAN))
+    return session.bind_turn(Turn("c_parent", parent=parent))
+
+  def by_its_driver(session):
+    turn = session.new_turn()
+    turn.abandon("close")
+    return turn
+
+  def by_a_failure(session):
+    turn = session.new_turn()
+    turn.close(TurnOutcome(kind=KIND_CRASHED, error="no build"))
+    return turn
+
+  def and_settled(session):
+    turn = by_a_failure(session)
+    turn.settle()
+    return turn
+
+  for depth in (0, 1):
+    for closed in (by_its_parent, before_it_was_bound, by_its_driver,
+                   by_a_failure, and_settled):
+      where = (depth, closed.__name__)
+      agent = _Asked([[TextDelta(text="late"), _IMAGE] + _ANSWER])
+      session, tmp = _session(None, agent=agent, depth=depth)
+      try:
+        session.autosave_interval_s = 0
+        events = []
+        session.on_event = events.append
+        turn = closed(session)
+        outcome, before = turn.outcome, dataclasses.asdict(turn.outcome)
+        state = turn.state
+        writes = _written(session)
+        final = session.run_turn(_user(), turn=turn)
+        assert agent.asked == 0, (where, "the model was asked")
+        assert session.conv.messages == [], where
+        assert events == [] and writes == [], (where, events, writes)
+        assert turn.outcome is outcome, where
+        assert dataclasses.asdict(outcome) == before, (where, outcome)
+        assert turn.state == state, (where, turn.state)
+        assert (final.role, final.content, final.stop_reason) == (
+          "assistant", [], "cancelled"), (where, final)
+      finally:
+        shutil.rmtree(tmp)
+
+
+def exercise_a_session_runs_a_turn_made_elsewhere():
+  """A child's turn is made where its launch is accepted, before there is a
+  session to run it. The session that gets it binds it as it binds its own."""
+  session, tmp = _session([_ANSWER, _ANSWER], depth=1)
+  try:
+    heard, given = [], []
+    session.on_event = heard.append
+    session.lease = object()
+    parent = Turn("c_parent")
+    turn = Turn("c_parent", parent=parent)
+    assert session.bind_turn(turn) is turn
+    record = turn.reply
+    assert record is not None
+    assert turn.lease is session.lease, "the lease was not bound"
+    assert session.bind_turn(turn).reply is not record, \
+      "a reply record is used again"
+    session.run_turn(_user(), turn=turn)
+    assert session.turn is turn and session.cancel is turn.cancel
+    assert _texts(session.conv) == [("user", "hi"), ("assistant", "answer")]
+    assert [type(e).__name__ for e in heard] == ["TextDelta", "TurnDone"]
+    assert turn.state == CLOSED and turn.outcome.kind == KIND_FINISHED
+    assert turn.conv_id == "c_parent" and turn.parent is parent
+    # The maker of the turn settles it. The child's transcript is its
+    # parent's to keep, so there is nothing to commit.
+    result = turn.settle()
+    assert result == NOT_APPLICABLE, result
+    slot_for(session.agent).free(turn)
+    assert not (Path(tmp) / ".phenix_agent").exists()
+    assert parent.state == RUNNING and parent.drained
+    # With a sink of its own the turn's events go there instead.
+    second = session.bind_turn(Turn("c_parent", parent=parent), given.append)
+    session.run_turn(_user("again"), turn=second)
+    assert [type(e).__name__ for e in given] == ["TextDelta", "TurnDone"], \
+      "the sink that was given heard %s" % given
+    assert len(heard) == 2, heard
+  finally:
+    shutil.rmtree(tmp)
+
+
+def exercise_a_turn_gets_its_reply_record_with_the_rest_of_its_binding():
+  """Under the turn's lock. A child is bound when its parent can already close
+  it, and that close finds the record and the conversation, or neither."""
+  session, tmp = _session([_ANSWER], depth=1)
+  gate = _Gate()
+  try:
+    turn = Turn("c_parent", parent=Turn("c_parent"))
+    holder = threading.Thread(target=lambda: turn.publish(gate), daemon=True)
+    holder.start()
+    assert gate.reached.wait(10)
+    binder = threading.Thread(target=lambda: session.bind_turn(turn),
+                              daemon=True)
+    binder.start()
+    binder.join(0.1)
+    assert binder.is_alive(), "bound while another thread held the turn"
+    assert turn.reply is None, "the record was set without the turn's lock"
+    gate.release.set()
+    binder.join(10)
+    holder.join(10)
+    assert turn.reply is not None and turn._conv is session.conv
+  finally:
+    gate.release.set()
+    shutil.rmtree(tmp)
+
+
+def exercise_a_top_level_turn_made_elsewhere_is_committed():
+  session, tmp = _session([_ANSWER])
+  try:
+    turn = session.bind_turn(Turn(session.conv.meta.id))
+    session.run_turn(_user(), turn=turn)
+    result = turn.settle()
+    assert result == COMMITTED, result
+    assert _texts(session.storage.load(session.conv.meta.id)) == [
+      ("user", "hi"), ("assistant", "answer")]
+  finally:
+    shutil.rmtree(tmp)
+
+
+def _cut_off(make, end):
+  """Run a child session's turn from ``make``, call ``end`` on it while the
+  stream is paused in the middle of a reply, then let the worker go. Returns
+  what ``run_turn`` gave the worker."""
+  gate = _Gate()
+  agent = _Asked([
+    [TextDelta(text="partial"), _IMAGE, gate, TextDelta(text=" and more"),
+     _IMAGE] + _TOOL_ROUND, _ANSWER])
+  session, tmp = _session(None, agent=agent, depth=1)
+  dispatched, events, got = [], [], []
+  _echo_tool(session, handler=lambda *args, **kwds: dispatched.append(1))
+  session.on_event = events.append
+  writes = _written(session)
+  turn = session.bind_turn(make())
+
+  def work():
+    try:
+      got.append(session.run_turn(_user(), turn=turn))
+    except BaseException as e:
+      got.append(e)
+
+  worker = threading.Thread(target=work, daemon=True)
+  worker.start()
+  try:
+    assert gate.reached.wait(10)
+    assert writes == ["store_attachment"], writes
+    end(turn)
+    assert turn.state == CLOSED and turn.cancel.is_set(), turn.state
+    outcome, live = turn.outcome, _texts(session.conv)
+    delivered = len(events)
+    assert outcome.kind == KIND_ABANDONED, outcome
+    assert turn.settle() == NOT_APPLICABLE
+    assert not turn.drained, "its worker is still in the stream"
+  finally:
+    gate.release.set()
+    worker.join(10)
+  assert not worker.is_alive()
+  slot_for(agent).free(turn)
+  assert turn.drained
+  assert _texts(session.conv) == live == [("user", "hi")], _texts(session.conv)
+  assert writes == ["store_attachment"], "an image was stored after the close"
+  assert len(events) == delivered, "an event was delivered after the close"
+  assert agent.asked == 1 and dispatched == [], (agent.asked, dispatched)
+  assert turn.outcome is outcome
+  shutil.rmtree(tmp)
+  return got[0]
+
+
+def exercise_a_child_closed_by_its_parent_publishes_nothing_more():
+  """The parent ends normally while the child's stream is paused. What the
+  child's worker does afterward goes nowhere, and ``run_turn`` gives it what
+  it gives the worker of a turn its driver abandoned."""
+  parent = Turn("c_parent")
+
+  def close_parent(turn):
+    parent.close(TurnOutcome(kind=KIND_FINISHED, finish=CLEAN))
+    assert turn.state == CLOSED, "the child outlived its parent"
+    assert turn.outcome.error == "parent", turn.outcome
+    assert not parent.drained, "a child of it is still working"
+
+  by_parent = _cut_off(lambda: Turn("c_parent", parent=parent), close_parent)
+  assert parent.outcome.kind == KIND_FINISHED and parent.drained
+  by_driver = _cut_off(lambda: Turn("c_parent"),
+                       lambda turn: turn.abandon("timeout"))
+  for final in (by_parent, by_driver):
+    assert isinstance(final, Message), repr(final)
+    assert [b.type for b in final.content] == ["text", "image"], final
+    assert final.content[0].data["text"] == "partial"
+    # Not "cancelled": who ran the turn reads how it ended from the outcome.
+    assert final.stop_reason is None, final.stop_reason
+
+
 def exercise_one_function_says_what_a_turn_done_is():
   for finish, stop_reason, expected in (
       ("cap", "tool_use", TERMINAL),      # the canonical finish decides
@@ -1560,6 +1856,33 @@ def exercise_nothing_of_a_reply_is_saved_beside_the_id_of_an_older_session():
       assert all((a, b) == (None, None) for _n, a, b in saved), (case, saved)
     finally:
       shutil.rmtree(tmp)
+
+
+def exercise_a_child_with_no_session_leaves_the_id_of_the_conversation():
+  """A sub-agent on a backend that keeps no session answers. Its turn is never
+  committed: its transcript is in the record of its parent. The conversation it
+  was launched from keeps the session it is in, and so does what the child was
+  handed as a conversation of its own."""
+  parent, tmp = _session(None, agent=_Resumable([]))
+  child, other = _session([_ANSWER], storage=parent.storage, depth=1)
+  try:
+    def launch():
+      child.conv.meta.agent_session_id = "its own"
+      turn = Turn(child.conv.meta.id, parent=parent.turn)
+      child.bind_turn(turn)
+      child.run_turn(_user("a task"), turn=turn)
+      assert turn.settle() == NOT_APPLICABLE
+
+    parent.agent.scripts = [[launch] + _ANSWER]
+    parent.run_turn(_user(), CancelToken())
+    assert child.turn.resume_point is None, child.turn.resume_point
+    assert child.conv.meta.agent_session_id == "its own"
+    assert parent.turn.settle_result == COMMITTED
+    assert parent.storage.load(
+      parent.conv.meta.id).meta.agent_session_id == "sid-1"
+  finally:
+    shutil.rmtree(tmp)
+    shutil.rmtree(other)
 
 
 def exercise_a_mid_turn_save_is_the_turns_autosave():
@@ -2278,8 +2601,10 @@ def exercise():
   exercise_nothing_is_dispatched_after_an_error_in_the_same_response()
   exercise_a_cancel_answers_cancelled_by_user()
   exercise_run_turn_makes_closes_and_settles_its_own_turn()
+  exercise_a_close_that_raises_still_settles_the_turn_run_turn_made()
   exercise_a_turn_whose_own_snapshot_fails_is_settled_as_failed()
   exercise_a_driver_whose_turn_has_no_snapshot_gets_its_agent_back()
+  exercise_a_failed_save_that_cannot_be_logged_gives_the_agent_back()
   exercise_a_turn_in_a_project_that_cannot_be_written_shows_no_failure()
   exercise_an_image_that_cannot_be_stored_costs_no_more_than_the_image()
   exercise_a_log_that_cannot_be_written_costs_no_turn()
@@ -2302,6 +2627,11 @@ def exercise():
   exercise_a_turn_abandoned_after_its_calls_were_answered_adds_no_second()
   exercise_a_closed_turn_leaves_the_conversations_metadata_alone()
   exercise_a_turn_closed_before_its_worker_starts_changes_nothing()
+  exercise_a_turn_closed_before_the_call_is_not_run()
+  exercise_a_session_runs_a_turn_made_elsewhere()
+  exercise_a_turn_gets_its_reply_record_with_the_rest_of_its_binding()
+  exercise_a_top_level_turn_made_elsewhere_is_committed()
+  exercise_a_child_closed_by_its_parent_publishes_nothing_more()
   exercise_one_function_says_what_a_turn_done_is()
   exercise_the_outcome_of_a_tool_round_and_an_answer()
   exercise_the_outcome_of_a_provider_error()
@@ -2323,6 +2653,7 @@ def exercise():
   exercise_no_save_of_a_turn_with_no_session_names_an_older_one()
   exercise_a_prompt_with_no_answer_costs_no_session()
   exercise_nothing_of_a_reply_is_saved_beside_the_id_of_an_older_session()
+  exercise_a_child_with_no_session_leaves_the_id_of_the_conversation()
   exercise_a_mid_turn_save_is_the_turns_autosave()
   exercise_a_cancel_just_before_an_approval_is_registered_shows_no_card()
   exercise_a_cancel_stops_a_tool_whose_approval_is_remembered()

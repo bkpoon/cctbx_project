@@ -312,7 +312,7 @@ class QtAgentRunner(QtCore.QObject):
     self._thread.start()
     return True
 
-  def cancel(self):
+  def cancel(self, reason="stop"):
     """Cancel the in-flight turn.
 
     Asks the turn for a cancel, which sets its token, wakes a worker that
@@ -322,9 +322,19 @@ class QtAgentRunner(QtCore.QObject):
     (``Turn.take_disposition``), and changes nothing after that. The next turn
     is never affected. No-op before the first turn. Must be called from the
     GUI thread.
+
+    Parameters
+    ----------
+    reason : str, optional
+        Why, for the turn's worker (``Turn.cancel_reasons``) and its outcome,
+        which keeps the first one. ``"stop"`` is the Stop button. ``"close"``
+        is for a caller that shuts the runner down next, also after a Stop
+        that has not ended the turn yet: a backend can then leave out a wait,
+        as ``claude_agent`` does for a sub-agent that is still running. It
+        does not promise that the turn ends within ``shutdown``'s timeout.
     """
     if self._turn is not None:
-      self._turn.request_cancel("stop")
+      self._turn.request_cancel(reason)
 
   def submit_approval(self, response):
     """Route a ``ToolApprovalResponse`` from the GUI to whoever asked.

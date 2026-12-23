@@ -312,10 +312,32 @@ class AgentSession:
     -------
     Turn
     """
-    turn = Turn(self.conv.meta.id, cancel=cancel)
-    record = turn.reply = _TurnRecord()
+    return self.bind_turn(Turn(self.conv.meta.id, cancel=cancel), sink)
+
+  def bind_turn(self, turn, sink=None):
+    """Make ``turn`` one that this session can run: give it a fresh reply
+    record, and attach the session's conversation, storage and lease.
+
+    ``new_turn`` does this for the turn it makes. A turn made elsewhere -- a
+    child's is made when its launch is accepted, before the child has a
+    session -- is bound here and then handed to ``run_turn``.
+
+    Parameters
+    ----------
+    turn : Turn
+        Keeps its own ``conv_id``, cancel token and parent.
+    sink : callable, optional
+        As for ``new_turn``.
+
+    Returns
+    -------
+    Turn
+        ``turn``.
+    """
+    record = _TurnRecord()
     turn.bind(
       conversation=self.conv, storage=self.storage, lease=self.lease,
+      reply=record,
       sink=sink if sink is not None else self._deliver,
       snapshot=lambda cut_off: _resumable_snapshot(self.conv, record, cut_off),
       # A child's transcript lives in its parent's record: nothing to commit.
@@ -330,9 +352,12 @@ class AgentSession:
 
     The agent's slot is taken first: one live worker for each agent. Then
     every event, transcript change and save goes through the turn, so that
-    once it is closed -- here, or by a driver that gave up on this worker --
-    nothing more is published. The session states how the turn ended on
-    ``turn.outcome``.
+    once it is closed -- here, by a driver that gave up on this worker, or
+    with the turn that launched it -- nothing more is published. The session
+    states how the turn ended on ``turn.outcome``.
+
+    A turn that is already closed when it gets here is not run: the agent is
+    not asked for a response, nothing is published, and the outcome stays.
 
     A turn made here, because the caller passed none, is also settled here
     (its final commit made), and the slot is freed however the turn ended. A
@@ -355,12 +380,13 @@ class AgentSession:
     max_turns : int, optional
         Safety cap for nested-agent loops. ``None`` means unbounded.
     turn : Turn, optional
-        From ``new_turn``.
+        From ``new_turn`` or ``bind_turn``.
 
     Returns
     -------
     Message
-        The final assistant message of the turn.
+        The final assistant message of the turn. For a turn closed before the
+        call, a message with no content and the stop reason ``"cancelled"``.
 
     Raises
     ------
@@ -402,8 +428,8 @@ class AgentSession:
         try:
           turn.close(record.outcome())
         finally:
-          # Also when that raised: the turn is closed then, and its worker
-          # returns.
+          # Also when that raised, for the turn's own snapshot or for one of
+          # its children: the turn is closed then, and its worker returns.
           if made_here:
             try:
               if turn.settle() == FAILED:
@@ -638,8 +664,9 @@ class AgentSession:
         return assistant_msg
 
   def _closed_under_us(self):
-    """What ``_run_turn`` returns when its turn was closed by the driver
-    before it could go on: nothing was appended and no request went out."""
+    """What ``_run_turn`` returns when its turn was closed, by the driver or
+    with its parent, before it could go on: nothing was appended and no
+    request went out."""
     return Message(role="assistant", content=[], timestamp=now(),
                    stop_reason="cancelled")
 
