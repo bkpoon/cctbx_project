@@ -3,10 +3,10 @@
 
 #if !defined(_OPENMP)
 
-#ifdef __cplusplus
-extern "C"
-{
-#endif
+// For C++ only, with C++ linkage on purpose: functions with the C names of the
+// OpenMP API would replace those of the OpenMP runtime in libraries that are
+// loaded later, as boost_adaptbx makes the symbols of extensions global on
+// Linux. Tested in scitbx/fftpack/boost_python/tst_fftpack.py.
 
 typedef int omp_lock_t;
 
@@ -81,10 +81,6 @@ omp_get_wtime(void);
 
 double
 omp_get_wtick(void);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* !defined(_OPENMP) */
 

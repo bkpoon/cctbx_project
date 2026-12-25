@@ -5,16 +5,8 @@
 #include <stdlib.h>
 #include <omptbx/stubs.h>
 
-extern "C" {
-
 void
 omp_set_num_threads(int num_threads)
-{
-}
-
-// Intel ICC 2018 links to this symbol instead of omp_set_num_threads
-void
-ompc_set_num_threads(int num_threads)
 {
 }
 
@@ -190,11 +182,6 @@ omp_test_nest_lock(omp_nest_lock_t* nlock)
   return nlock->count;
 }
 
-#if defined(_MSC_VER)
-// warning C4297: function assumed not to throw an exception but does
-# pragma warning(disable:4297)
-#endif
-
 double
 omp_get_wtime(void)
 {
@@ -216,7 +203,5 @@ omp_get_wtick(void)
   // return 365. * 86400.;
   throw std::runtime_error("omptbx: omp_get_wtick() not implemented.");
 }
-
-} // extern "C"
 
 #endif /* !defined(_OPENMP) */

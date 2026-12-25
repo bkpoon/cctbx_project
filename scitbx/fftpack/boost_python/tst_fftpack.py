@@ -270,6 +270,22 @@ def test_comprehensive_rc_1d(max_transform_size):
     fft.forward(v_tr)
     compare_vectors(n, m, v_in, v_tr)
 
+def exercise_openmp_names():
+  """
+  Without OpenMP the extension uses the stubs of omptbx. They must not have
+  the names of the OpenMP API in the compiled library: extensions are
+  imported with global symbols on Linux, and a library loaded later that
+  uses OpenMP would call the stubs, not its own runtime.
+
+  This is tested here because omptbx/tst.py is in no run_tests.py.
+  """
+  if (omptbx.have_omp_h): return
+  import ctypes
+  lib = ctypes.CDLL(fftpack.ext.__file__)
+  for name in ["omp_set_num_threads", "omp_get_num_threads",
+               "omp_get_max_threads", "omp_get_thread_num"]:
+    assert not hasattr(lib, name), name
+
 def run():
   show_times = libtbx.utils.show_times()
   from scitbx.python_utils import command_line
@@ -291,6 +307,7 @@ def run():
   test_complex_to_complex_3d(flags.Verbose)
   test_real_to_complex_3d(flags.Verbose)
   exercise_real_to_complex_padding_area()
+  exercise_openmp_names()
   max_transform_size = 300
   test_comprehensive_cc_1d(max_transform_size)
   test_comprehensive_rc_1d(max_transform_size)
