@@ -10,6 +10,26 @@ import os
 from pathlib import Path
 
 
+def _expanded(path):
+  """``path`` with a leading ``~`` or ``~user`` replaced by that home directory.
+
+  On POSIX ``~name`` for a name that is no user is left as it is, a file name
+  like any other, which is what a shell does. Windows does not look the user
+  up: where the current profile directory is named after the user, ``~name``
+  is taken for the directory ``name`` beside it, whether or not it exists.
+  ``Path.expanduser`` raises where this leaves the path unchanged.
+
+  Parameters
+  ----------
+  path : str or pathlib.Path
+
+  Returns
+  -------
+  pathlib.Path
+  """
+  return Path(os.path.expanduser(str(path)))
+
+
 def resolve_project_dir(cli_arg=None, embedded_arg=None):
   """Resolve the active project directory.
 
@@ -24,18 +44,23 @@ def resolve_project_dir(cli_arg=None, embedded_arg=None):
   embedded_arg : str, optional
       A directory passed by an embedding GUI's constructor.
 
+  A leading ``~`` is the user's home directory in all three: ``resolve()``
+  alone would make it a directory named ``~`` under the working directory.
+  ``~name`` is that user's home directory; see ``_expanded`` for a name that
+  is no user.
+
   Returns
   -------
   pathlib.Path
       The resolved (absolute) active project directory.
   """
   if cli_arg is not None:
-    return Path(cli_arg).resolve()
+    return _expanded(cli_arg).resolve()
   if embedded_arg is not None:
-    return Path(embedded_arg).resolve()
+    return _expanded(embedded_arg).resolve()
   env = os.environ.get("PHENIX_PROJECT_DIR")
   if env:
-    return Path(env).resolve()
+    return _expanded(env).resolve()
   return Path.cwd().resolve()
 
 
@@ -61,5 +86,5 @@ def chat_root_for(project_dir):
   """
   override = os.environ.get("PHENIX_AGENT_HOME")
   if override:
-    return Path(override)
+    return _expanded(override)
   return Path(project_dir) / ".phenix_agent"

@@ -5,7 +5,7 @@ import sys
 try:
   from qttbx.qt.QtWidgets import QApplication
 except ImportError:
-  print("PySide2/PySide6 not available; skipping")
+  print("Skipped: *: PySide2/PySide6 not available")
   print("OK")
   sys.exit(0)
 

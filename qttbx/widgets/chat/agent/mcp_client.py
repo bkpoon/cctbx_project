@@ -66,6 +66,12 @@ class McpToolResult:
   is_error: bool = False
 
 
+def _said(exc):
+  """What ``exc`` says, or the name of its type if it says nothing."""
+  text = str(exc)
+  return text if text.strip() else type(exc).__name__
+
+
 def error_result(message):
   """Construct an ``McpToolResult`` flagged as an error.
 
@@ -137,13 +143,32 @@ def _effective_timeout(input, base_timeout):
 
 
 def _derive_risk(raw):
+  """The risk class of an MCP tool, from the hints it was annotated with.
+
+  The hints arrive as an ``mcp`` model or as a plain dict. The model's fields
+  are snake_case under camelCase aliases, so it is dumped by alias: a plain
+  ``model_dump()`` yields ``read_only_hint``, and reading only
+  ``readOnlyHint`` then classes every tool as ``write``. Both spellings are
+  read, so a dict in either one, or a model of a version that names its
+  fields differently, is classed the same.
+
+  Parameters
+  ----------
+  raw : object
+      The tool as listed by the server; its ``annotations`` may be absent.
+
+  Returns
+  -------
+  str
+      ``"destructive"``, ``"read"`` or ``"write"`` (the default).
+  """
   ann = getattr(raw, "annotations", None) or {}
-  # Pydantic models vs plain dicts both supported.
   if not isinstance(ann, dict):
-    ann = getattr(ann, "model_dump", lambda: {})() or {}
-  if ann.get("destructiveHint"):
+    dump = getattr(ann, "model_dump", None)
+    ann = (dump(by_alias=True) if dump is not None else {}) or {}
+  if ann.get("destructiveHint") or ann.get("destructive_hint"):
     return "destructive"
-  if ann.get("readOnlyHint"):
+  if ann.get("readOnlyHint") or ann.get("read_only_hint"):
     return "read"
   return "write"
 
@@ -304,7 +329,10 @@ class McpServerConnection:
 
     On failure (server down, tool raised, cancel) the result has
     ``is_error=True`` so the dispatch loop in ``AgentSession`` surfaces it
-    to the model rather than aborting the turn.
+    to the model rather than aborting the turn. A result that has arrived is
+    returned although the cancel is set by then: what the tool did, the start
+    of a job for instance, must be known. Only its images are not kept, nor is
+    one that cannot be stored; a text item says so in the place of each.
 
     Parameters
     ----------
@@ -313,7 +341,8 @@ class McpServerConnection:
     input : dict
         Tool arguments matching the tool's input schema.
     cancel : CancelToken
-        Polled while the call is in flight; cancels the task when set.
+        Polled while the call is in flight; cancels the task when set. Read
+        again before an image of the result is stored.
     timeout : float, optional
         Base per-call timeout in seconds (default ``60.0``). Widened
         automatically for blocking long-poll tools -- see
@@ -339,12 +368,12 @@ class McpServerConnection:
       raw = self._run_async(
         self._async_call(name, input, timeout=eff_timeout, cancel=cancel),
         timeout=eff_timeout + 30.0)
-      # _convert_result stays inside the try: persisting an image item can
-      # raise (e.g. an attachment-store OSError on a full disk), and that must
-      # become an error result -- not escape call_tool's never-raise contract.
-      return self._convert_result(raw)
+      # _convert_result stays inside the try: what it raises on a result it
+      # cannot read must become an error result -- not escape call_tool's
+      # never-raise contract.
+      return self._convert_result(raw, cancel)
     except Exception as exc:
-      return error_result("Tool call failed: %s" % exc)
+      return error_result("Tool call failed: %s" % _said(exc))
 
   # ---- test hooks ----------------------------------------------------------
 
@@ -510,12 +539,22 @@ class McpServerConnection:
     """Return the risk class for ``name`` (``"write"`` if unknown)."""
     return self._risk_by_name.get(name, "write")
 
-  def _convert_result(self, raw):
+  def _convert_result(self, raw, cancel):
     """Convert a raw fastmcp result into an ``McpToolResult``.
 
     Text and resource items are copied through; image items are
     base64-decoded and persisted via ``self.storage``, with the resulting
-    sha256 referenced on the item.
+    sha256 referenced on the item. Once ``cancel`` is set no image is
+    persisted, and a text item says so in its place. So it does, with the
+    reason, for an image that cannot be stored: in a directory that cannot be
+    written, or on a full disk. The rest of the result is kept.
+
+    Parameters
+    ----------
+    raw : object
+        The ``CallToolResult`` of the call.
+    cancel : CancelToken
+        That of the call.
 
     Returns
     -------
@@ -544,8 +583,24 @@ class McpServerConnection:
             type="text",
             text="[image dropped: invalid base64 (%s)]" % exc))
           continue
-        att = self.storage.store_attachment(
-          self.conv_id, data, mime)
+        if cancel.is_set():
+          # The turn may be over, and nothing is written for one that is.
+          items.append(McpToolItem(
+            type="text", text="[image not kept: the turn was stopped]"))
+          continue
+        try:
+          att = self.storage.store_attachment(
+            self.conv_id, data, mime)
+        except Exception as exc:
+          why = " ".join(_said(exc).split())
+          try:
+            print("MCP %s: an image was not kept: %s"
+                  % (self.config.name, why), file=self.log)
+          except Exception:
+            pass                         # the log can be on the same full disk
+          items.append(McpToolItem(
+            type="text", text="[image not kept: %s]" % why))
+          continue
         items.append(McpToolItem(type="image",
                                  sha256=att.sha256, mime=mime))
       elif t == "resource":

@@ -2,9 +2,9 @@
 
 ``CancelToken`` is a thread-safe flag the GUI sets when the user clicks
 Stop. The ``AgentSession`` checks it between events, API calls, and
-tool dispatches. ``TurnCancelled`` is raised when ``_await_approval``
-is woken by a ``_Cancelled`` sentinel pushed into the approval queue
-by the GUI on Stop.
+tool dispatches. ``TurnCancelled`` is raised where a cancel ends something
+that has no result to return: a wait on the user, the build of a sub-agent, a
+sub-agent whose parent's turn is over.
 """
 
 import threading
@@ -89,9 +89,9 @@ class CancelToken:
   """Thread-safe boolean flag.
 
   Set by the GUI's Stop handler; checked by the worker thread between
-  events and tool dispatches. Setting it does NOT wake a thread parked on
-  a ``queue.Queue`` — that needs the ``_Cancelled`` sentinel push (see
-  ``tools.py``).
+  events and tool dispatches. Setting it does NOT wake a thread that is
+  waiting: ``Turn.request_cancel`` does that, by also cancelling the approvals
+  and questions the turn waits on.
   """
 
   def __init__(self):
@@ -105,8 +105,18 @@ class CancelToken:
 
 
 class TurnCancelled(Exception):
-  """Raised when the approval queue delivers a ``_Cancelled`` sentinel.
+  """Raised when a cancel ends something that has no result to return.
 
-  Raised by ``AgentSession._await_approval`` and caught in
-  ``_dispatch_and_build_results`` to end the turn cleanly.
+  - The wait for an approval or an answer: ``AgentSession._await_approval``
+    and ``_await_question_answer``, when the turn cancels what they wait on.
+  - The build of a sub-agent: the ``build_child`` factory, when it finds the
+    child's turn cancelled. What it had opened is released on a thread of
+    that turn, which may still be at it when this reaches the caller.
+  - ``subagent.run_child``, for a child whose parent's turn is over: its
+    result is dropped. A child that was only cancelled returns its partial
+    record.
+
+  ``AgentSession._dispatch_and_build_results`` catches it, answers the tool
+  call as cancelled and lets the turn end cleanly. The SDK-backed agent does
+  the same in the body of its ``run_subagent`` tool.
   """

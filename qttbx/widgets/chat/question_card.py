@@ -54,9 +54,9 @@ class QuestionCard(QtWidgets.QFrame):
     if not self._questions:
       # A malformed/empty payload (not a list of question dicts) leaves
       # nothing to render. The agent worker that emitted
-      # phenix_ask_user_question is parked on question_queue.get() waiting
-      # for an answer a Submit click can no longer produce -- so release it
-      # ourselves with a safe error answer instead of hanging the turn.
+      # phenix_ask_user_question is waiting on its turn for an answer a
+      # Submit click can no longer produce -- so release it ourselves with a
+      # safe error answer instead of hanging the turn.
       # Deferred via singleShot because the caller
       # (ConversationView.add_question_request) connects `answered` only
       # AFTER set_request returns; a synchronous emit would be dropped.
@@ -189,8 +189,8 @@ class QuestionCard(QtWidgets.QFrame):
 
     Called when the card's turn ends while still unanswered (the user stopped
     the turn) so a later Submit can't emit a stale answer whose ``request_id``
-    the parked worker no longer waits on -- mirroring ``ToolApprovalCard.
-    finalize`` and the approval-misroute guard. Marks the card resolved (so
+    the parked worker no longer waits on -- as ``ToolApprovalCard.finalize``
+    does for an undecided approval. Marks the card resolved (so
     ``click_submit`` won't fire), disables its buttons, and hides it. A no-op
     once a real answer has been emitted.
     """

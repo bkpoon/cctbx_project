@@ -11,7 +11,7 @@ from libtbx.utils import format_cpu_times
 try:
   from qttbx.qt import QtWidgets
 except ImportError:
-  print("PySide2/PySide6 not available; skipping")
+  print("Skipped: *: PySide2/PySide6 not available")
   print("OK")
   sys.exit(0)
 
@@ -551,9 +551,9 @@ def exercise_allow_remember_hides_checkbox():
 
 
 def exercise_finalize_disables_card_without_emitting():
-  """finalize() disables an undecided card WITHOUT emitting a decision, so a
-  later stray/queued click can't route a stale response into a subsequent turn
-  (the approval-misroute guard). A no-op once a real decision has emitted."""
+  """finalize() disables an undecided card WITHOUT emitting a decision: its
+  turn is over, so a later stray/queued click has nothing to decide and must
+  emit nothing. A no-op once a real decision has emitted."""
   from qttbx.widgets.chat.tool_approval import ToolApprovalCard
   app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
   init_default_app_font(app)

@@ -312,11 +312,63 @@ class _ElideMixin(object):
     Ordinary text is left alone but for its breaks, so it stays
     comparable.
     """
-    text = _one_break_per_line(text)
-    if not _could_be_markup(text):
-      return text
-    return ('<p style="white-space:pre-wrap">%s</p>'
-            % html.escape(text, quote=False))
+    return plain_tooltip(text)
+
+
+def plain_tooltip(text):
+  """``text`` as a tooltip that shows it as the text it is.
+
+  A tooltip auto-detects rich text, and rich text loads its pictures
+  itself: a string that holds ``<img src='/a/local/file'>`` opened that
+  file on a hover. One that could be taken for markup is converted to
+  escaped HTML, its whitespace kept; ordinary text is left alone but for
+  its line breaks, so it stays comparable.
+
+  Parameters
+  ----------
+  text : str
+      Text from outside the program: a tool's name, a link's title, a
+      name out of a stored file.
+
+  Returns
+  -------
+  str
+  """
+  text = _one_break_per_line(text)
+  if not _could_be_markup(text):
+    return text
+  return ('<p style="white-space:pre-wrap">%s</p>'
+          % html.escape(text, quote=False))
+
+
+def plain_message_box(parent, icon, title, text):
+  """A message box that shows ``text`` as the text it is.
+
+  The static calls (``QMessageBox.warning`` and the like) leave the box to
+  decide whether its text is markup, and rich text loads its pictures
+  itself: an error that quoted ``<img src='/a/local/file'>`` out of a
+  stored conversation opened that file when it was shown.
+
+  Parameters
+  ----------
+  parent : QtWidgets.QWidget or None
+  icon : QtWidgets.QMessageBox.Icon
+  title : str
+      The window title, a fixed one.
+  text : str
+      What is said. It may quote text from outside the program.
+
+  Returns
+  -------
+  QtWidgets.QMessageBox
+      Not yet shown, with an OK button; the caller runs it.
+  """
+  box = QtWidgets.QMessageBox(parent)
+  box.setIcon(icon)
+  box.setWindowTitle(title)
+  box.setTextFormat(QtCore.Qt.PlainText)           # before the text is set
+  box.setText(text)
+  return box
 
 
 def _as_qt_holds(text):

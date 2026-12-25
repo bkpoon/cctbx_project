@@ -12,8 +12,104 @@ Layout::
 
 Atomic writes via tmp + rename. Lazy directory creation. Content-addressed
 attachments (sha256-keyed; automatic dedup within a conversation).
+
+A save is a snapshot of the whole conversation, and each has a number. Two
+values are kept for each conversation, for the whole process: the last number
+*published* and a *floor*. A save below either is refused at its replace, so
+a writer that stalls cannot put an older snapshot over a newer one, and a
+turn that has closed (which raises the floor) is not written to by what it
+left behind. Two processes can give one number to two saves, so each save also
+has a *token*, a random value made for it alone. ``messages.json`` is replaced
+first and carries the number, the token and a copy of the metadata;
+``meta.json`` follows with the same two. A reader that finds the two files of
+different saves, or no ``meta.json``, takes the copy; a load and a listing go
+by the same rule.
+
+Between processes the token in ``messages.json`` tells whose transcript is on
+disk. Each process remembers the one it last loaded or saved of a
+conversation. If another one is there, another process has saved the
+conversation since: the lease is *behind*, and saves nothing until the
+conversation has been loaded. A save whose replace raised may be on disk all
+the same: a server on the network renames the file, and its answer is lost.
+Its token is remembered as well, so that what is there is known for ours. A
+file with no token, from before there were any, goes by its number. Every save
+makes this comparison for itself, immediately before it looks at the marker
+and replaces the files.
+
+Ownership of a conversation is a *lease*. The ``.open`` marker names a
+process, so it cannot tell two owners in one process apart; a table for the
+whole process holds at most one live lease for each conversation, whichever
+storage object asked. ``acquire_lease`` hands one out with the marker, and
+``release_lease`` takes back exactly the lease it is given. A save, which is
+what writes ``messages.json`` and ``meta.json``, is made only for the holder of
+the live lease, and not while another live process holds the marker. The other
+writes to a conversation's directory present no lease and are not checked: an
+attachment, a sub-agent record, ``delete``, and the files that other modules
+keep there, such as the job history.
+
+A live lease can be without its marker: the marker could not be written, or an
+Unlock has cleared it. Each save under such a lease first tries to publish it.
+So does a holder's poll, but a run without a window never polls. If the
+directory could not be written when the lease was taken, the lease says so
+(``Lease.unwritable``), and whoever would leave out a save for that asks first
+(``can_write``), which tries as well. No marker is published for a lease that
+is behind, or may be: it can save nothing, and its marker would keep out the
+one who has the newer transcript. One that was published is taken back if the
+lease is found behind just after. If that cannot be told just then, or the
+marker cannot be removed, it stays, and the next save or poll settles it. One
+rule goes before these: while a save of ours is inside its replaces, the marker
+is published, or kept, whatever is found on disk. Who came in then would have
+their save written over when the replace goes through.
+
+Four locks:
+
+============= ============  =============================================
+Lock          One for each  Covers
+============= ============  =============================================
+*write lock*  conversation  One save, from its check to its last replace.
+*marker lock* conversation  The removal of a marker of ours: a look whether
+                            it is still ours, and the unlink.
+*index lock*  chat root     A scan of the conversations with the write of
+                            ``index.json`` that follows it. A delete: the
+                            removal of the directory with the scan and
+                            write that take it out of the index.
+*order lock*  process       The numbers, the stamps and the leases, and the
+                            tables of locks.
+============= ============  =============================================
+
+The first three are held across file I/O, the last never:
+
+- The write lock: the stamps (number and token) in the two files, then the
+  marker, then the two replaces, in this order.
+- The marker lock: one read of the marker and its removal.
+- The index lock: the index's own scan and write, with what they log, and the
+  removal of a directory.
+
+A marker is published under none of the four, and the stamps are looked at
+for it before and after. A lease that is given back meanwhile leaves the removal
+to whoever is publishing it.
+
+No two of the first three are ever held together: a save gives the write lock
+back before it brings the index up to date, and before it removes a marker that
+a release left to it. The write lock or the index lock may be held when the
+order lock is taken, and nothing is taken under that. So a replace of a
+conversation's files that stalls holds up the later saves of that conversation
+only, and closing a turn or releasing a lease waits for no replace. One of
+``index.json`` that stalls holds up what needs the index.
+
+With the scan and the write in one piece, no scan older than a change is
+written over the index that has the change: whoever changed something scans
+again afterward. The one exception is a save whose replace of ``meta.json``
+failed, which raises instead; a scan that was under way can then leave the
+older metadata in the index until the next one. A scan can meet a save between
+its two replaces, and then goes by the copy, as above.
+
+All four are of this process. Two processes that rewrite one ``index.json``
+can still race; the index is a cache, and the next reindexing save corrects
+it.
 """
 
+import collections
 import errno
 import hashlib
 import json
@@ -21,7 +117,9 @@ import mimetypes
 import os
 import socket
 import sys
+import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import asdict
 from datetime import datetime
@@ -62,10 +160,23 @@ class ConversationStorage:
   project_dir : str or pathlib.Path
       Project directory whose chat root holds the conversations.
   log : file-like, optional
-      Stream for diagnostic messages. Defaults to ``sys.stdout``.
+      Stream for diagnostic messages. Defaults to ``sys.stdout``. A line that
+      cannot be written is dropped, and nothing fails for it.
+  require_marker : bool, optional
+      Can only be true: every save presents the live lease of its
+      conversation and is refused without one.
+
+  Raises
+  ------
+  ValueError
+      If ``require_marker`` is false.
   """
 
-  def __init__(self, project_dir, log=None):
+  def __init__(self, project_dir, log=None, require_marker=True):
+    if not require_marker:
+      raise ValueError(
+        "require_marker=False: a conversation is written only by the holder "
+        "of its marker; the mode that did not enforce this was removed")
     self.project_dir = Path(project_dir)
     self.root = chat_root_for(self.project_dir)
     self.log = log if log is not None else sys.stdout
@@ -73,6 +184,21 @@ class ConversationStorage:
     # deferred sweep_stale_tmp() (the GUI schedules it off the constructor).
     # __init__ stays filesystem-free.
     self._swept_stale_tmp = False
+    # The real path of the conversations directory, resolved on first need by
+    # a call that may touch the filesystem (see _order_key).
+    self._order_root = None
+    # Set when a save could not update index.json: the next listing rebuilds
+    # it from the directories instead of trusting the cached file.
+    self._index_stale = False
+
+  def _say(self, line):
+    """One line in the log, if that can be written: it may be on the disk that
+    is full, and what storage does is not to fail for that. Every line of this
+    module goes through here."""
+    try:
+      print(line, file=self.log)
+    except Exception:
+      pass
 
   # ---- conversations -------------------------------------------------------
 
@@ -80,7 +206,9 @@ class ConversationStorage:
     """Return conversation metadata, rebuilding the index if needed.
 
     Reads the cached ``index.json``, or rebuilds it from the on-disk
-    conversations when the index is missing or corrupt.
+    conversations when the index is missing or corrupt. A save that was
+    interrupted between its two files updated no index; the row of its
+    conversation comes from the files (see ``_cached_metas``).
 
     Returns
     -------
@@ -88,28 +216,38 @@ class ConversationStorage:
         Metadata for the stored conversations.
     """
     index_path = self.root / "index.json"
-    if index_path.exists():
+    if not self._index_stale and index_path.exists():
       try:
         with open(index_path, encoding="utf-8") as fh:
           data = json.load(fh)
+          written = os.fstat(fh.fileno()).st_mtime_ns
         # An index written before subagent transcripts were listed contains
         # no view rows, and the cache is preferred over the scan -- so without
         # this check every review that already exists on disk stays invisible
         # until some unrelated save happens to rebuild. Self-healing: the
         # rebuild below stamps the current generation.
-        if int(data.get("views_generation", 0)) >= _VIEWS_GENERATION:
-          return [_meta_from_dict(d) for d in data.get("conversations", [])]
-        print("storage: index.json predates subagent views; rebuilding",
-              file=self.log)
+        if int(data.get("views_generation", 0)) < _VIEWS_GENERATION:
+          self._say("storage: index.json predates subagent views; rebuilding")
+        elif self._index_misses_a_directory(data):
+          # A save whose index update failed, here or in another process,
+          # left a conversation on disk that the cached listing lacks.
+          self._say(
+            "storage: index.json lacks a conversation on disk; rebuilding")
+        else:
+          return self._cached_metas(data, written)
       except Exception as e:
-        print("storage: index.json unreadable (%s); rebuilding"
-              % e, file=self.log)
+        self._say("storage: index.json unreadable (%s); rebuilding" % e)
     return self._rebuild_index()
 
   def load(self, conv_id):
     """Load a conversation's meta and messages.
 
     Attachments and subagents are loaded on demand, not here.
+
+    The caller then holds what is on disk, so a live lease on the
+    conversation that was ``behind`` no longer is, unless another process
+    saved once more while this read. Load the conversation one is working on
+    only to go on with what this returns.
 
     Parameters
     ----------
@@ -135,12 +273,21 @@ class ConversationStorage:
     conv_dir = self._conv_dir(conv_id)
     if not conv_dir.exists():
       raise Sorry("Conversation not found: %s" % conv_id)
+    entry = _order_for(self._order_key(conv_id))
+    with _order_lock:
+      own_writes = entry.own_writes
     try:
-      meta_doc = _read_json(conv_dir / "meta.json")
-      _check_schema_version(meta_doc, str(conv_dir / "meta.json"))
-      meta = _meta_from_dict(meta_doc)
       messages_doc = _read_json(conv_dir / "messages.json")
       _check_schema_version(messages_doc, str(conv_dir / "messages.json"))
+      try:
+        meta_doc = _paired_meta(conv_dir, messages_doc)
+      except (OSError, ValueError):
+        # A meta.json that cannot be read: the copy still can.
+        meta_doc = messages_doc.get("meta")
+        if not isinstance(meta_doc, dict):
+          raise
+      _check_schema_version(meta_doc, str(conv_dir / "meta.json"))
+      meta = _meta_from_dict(meta_doc)
       messages = [_message_from_dict(m)
                   for m in messages_doc.get("messages", [])]
     except Sorry:
@@ -156,6 +303,7 @@ class ConversationStorage:
       # Sorry-only contract instead of leaking a cryptic raw exception.
       raise Sorry("Conversation '%s' could not be loaded; its files are "
                   "missing or corrupt (%s)." % (conv_id, e))
+    self._note_loaded(entry, _stamp_of(messages_doc), own_writes)
     # Attachments and subagents loaded on demand.
     return Conversation(meta=meta, messages=messages,
                         attachments={}, subagents=[])
@@ -173,16 +321,92 @@ class ConversationStorage:
       messages=list(record.messages),
       attachments={}, subagents=[record])
 
-  def save(self, conv, reindex=True):
-    """Write ``meta.json`` and ``messages.json`` atomically, optionally reindex.
+  def save(self, conv, reindex=True, lease=None):
+    """Save a snapshot of ``conv``, numbered as this is called.
+
+    The save of a driver: a rename, a close, a first save. A turn saves
+    through ``save_snapshot`` with the number it holds. See there for what is
+    written and when a save is refused.
+
+    Parameters
+    ----------
+    conv : Conversation
+        The conversation to persist.
+    reindex : bool, optional
+        Whether to refresh ``index.json`` afterward.
+    lease : Lease, optional
+        The writer's lease on the conversation. Without it the save is
+        refused.
+
+    Returns
+    -------
+    bool
+        Whether both files were replaced.
+    """
+    return self.save_snapshot(conv, reindex=reindex,
+                              lease=lease) == SAVE_WRITTEN
+
+  def issue_snapshot(self, conv_id):
+    """The next snapshot number of a conversation.
+
+    A turn takes one for an autosave before it looks at its own state, so
+    that the number its close reserves afterward is always the higher one.
+
+    Returns
+    -------
+    int
+    """
+    entry = _order_for(self._order_key(conv_id))
+    with _order_lock:
+      entry.issued += 1
+      return entry.issued
+
+  def close_snapshot(self, conv_id):
+    """Reserve the number of a closed turn's frozen snapshot and raise the
+    floor to it.
+
+    Every save numbered before this one is refused from now on, unless it is
+    already past its check. Takes the order lock only and touches no file, so
+    closing a turn never waits for the filesystem.
+
+    Returns
+    -------
+    int or None
+        ``None`` when this storage has not resolved its directory yet, which
+        would take a filesystem call: nothing is reserved, and the commit
+        that follows is numbered when it is made.
+    """
+    key = self._order_key(conv_id, resolve=False)
+    if key is None:
+      return None
+    entry = _order_for(key)
+    with _order_lock:
+      entry.issued += 1
+      entry.floor = entry.issued
+      return entry.issued
+
+  def save_snapshot(self, conv, reindex=True, snapshot=None, lease=None):
+    """Write ``messages.json`` and ``meta.json`` as one numbered snapshot.
 
     A transcript that would end in an un-persistable tail -- an assistant
     ``tool_use`` with no following ``tool_result``, or an empty-content assistant
     -- is trimmed to the well-formed prefix first (see ``persistable_prefix``),
-    so no caller -- the worker's mid-turn autosave or the GUI turn-end / error /
-    close / rename saves -- can freeze an un-resumable conversation on disk. The
-    live message list is snapshotted before trimming so a GUI-thread save can run
-    while the worker is still appending this turn without racing it.
+    so no caller can freeze an un-resumable conversation on disk. The live
+    message list is snapshotted before trimming so a save can run while a
+    worker is still appending.
+
+    If the marker of the lease is not there, this first tries to publish it,
+    unless the lease is behind (see ``_restore_marker``). The save goes on
+    whatever comes of that: another process that has the conversation, or has
+    saved it, refuses it below, and a directory that cannot be written fails it
+    with an error of its own.
+
+    Both temporary files are written under no lock. The save then takes the
+    conversation's write lock and is refused if its number is below the last
+    one published or below the floor; otherwise ``messages.json`` is replaced,
+    then ``meta.json``. A save that stalls before that check publishes
+    nothing; one that stalls inside a replace is followed by whatever waits
+    behind it on the write lock.
 
     Parameters
     ----------
@@ -200,6 +424,41 @@ class ConversationStorage:
         that a hard kill mid-turn can leave this conversation ordered by its
         previous turn-end time on the next launch (sidebar order and startup
         auto-restore) until a later reindexing save heals it -- nothing is lost.
+        An index that cannot be written does not fail the save: the
+        conversation is on disk, and the next listing rebuilds the index.
+    snapshot : int, optional
+        The number from ``issue_snapshot`` or ``close_snapshot``. ``None``
+        numbers the save now.
+    lease : Lease, optional
+        The writer's lease on the conversation. A save is refused that
+        presents none, or one that was revoked. So is any save while another
+        live process holds the conversation's marker, or the marker cannot be
+        read, whether or not the lease has a marker of its own; and any save
+        while the transcript on disk is not the one this process last loaded
+        or saved (``Lease.behind``), or the files cannot be read to tell. The
+        log says which it was.
+
+    Returns
+    -------
+    str
+        ``SAVE_WRITTEN``; ``SAVE_SUPERSEDED`` when nothing was written because
+        a snapshot at least as new is on disk; ``SAVE_REFUSED`` when nothing
+        was written because the writer does not hold the conversation, has not
+        loaded what another process saved, or cannot tell since the marker or
+        the files cannot be read; or because a newer save or a turn that ended
+        later came before it and nothing newer is on disk. A refusal is a
+        ``SaveRefused``, whose ``reason`` says which it was, for the user.
+
+    Raises
+    ------
+    libtbx.utils.Sorry
+        For a read-only transcript, which owns no directory.
+    OSError
+        If a file could not be written or replaced. After a failed replace of
+        ``meta.json`` the new messages are on disk with the copy of the
+        metadata they carry. A replace that raised can have been made all the
+        same. The snapshot is then on disk although its save has failed, and
+        the next save goes over it as over any other one of this process.
     """
     # A readonly view owns no directory -- writing one would fork the child's
     # transcript into a second, divergent copy that the parent's record no
@@ -210,26 +469,113 @@ class ConversationStorage:
       from libtbx.utils import Sorry
       raise Sorry("Conversation '%s' is a read-only transcript and cannot be "
                   "saved." % conv.meta.id)
+    if lease is not None and self._lacks_marker(lease):
+      self._restore_marker(lease)
+    if lease is None or lease.revoked:
+      # Decided again at the replace, where it counts; this early answer only
+      # keeps a writer with no claim from making a directory.
+      return self._refuse_save(conv.meta.id, _no_lease(lease))
     self._ensure_root()
     conv_dir = self._conv_dir(conv.meta.id)
     conv_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(conv_dir / "meta.json", _meta_to_dict(conv.meta))
-    # Snapshot the messages up front, THEN trim: a GUI-thread save (turn-end /
-    # error / close) can run while the worker thread is still appending this turn
-    # -- a YIELDED error leaves run_turn mid-flight with is_busy() still true, and
-    # the session drives the SAME Conversation object the window hands to save().
-    # persistable_prefix returns the live list when nothing needs trimming, so
-    # without a private copy the serialization below would race conv.append and
-    # could persist an orphaned/empty tail. list(...) is an atomic snapshot under
-    # the GIL; the trim then drops any un-persistable tail (see persistable_prefix)
-    # so no writer freezes an un-resumable transcript on disk.
+    entry = _order_for(self._order_key(conv.meta.id))
+    token = uuid.uuid4().hex
+    with _order_lock:
+      if snapshot is None:
+        entry.issued += 1
+        snapshot = entry.issued
+      stamp = _Stamp(entry.base + snapshot, token)
+    meta = _meta_to_dict(conv.meta)
+    meta["snapshot"], meta["snapshot_token"] = stamp
+    # Snapshot the messages up front, THEN trim: a save can run while a worker
+    # thread is still appending this turn, and the session drives the SAME
+    # Conversation object a driver hands to save(). persistable_prefix returns
+    # the live list when nothing needs trimming, so without a private copy the
+    # serialization below would race conv.append and could persist an
+    # orphaned/empty tail. list(...) is an atomic snapshot under the GIL; the
+    # trim then drops any un-persistable tail (see persistable_prefix) so no
+    # writer freezes an un-resumable transcript on disk.
     messages = persistable_prefix(list(conv.messages))
-    _atomic_write_json(conv_dir / "messages.json", {
+    messages_doc = {
       "schema_version": _SCHEMA_VERSION,
+      "snapshot": stamp.number,
+      "snapshot_token": stamp.token,
+      "meta": meta,
       "messages": [_message_to_dict(m) for m in messages],
-    })
+    }
+    targets = [conv_dir / "messages.json", conv_dir / "meta.json"]
+    pending = []
+    marker_due = False
+    try:
+      for path, doc in zip(targets, (messages_doc, meta)):
+        pending.append(_write_tmp_json(path, doc))
+      with entry.write_lock:
+        # Decided here, after the write lock is taken. First, is the
+        # transcript on disk the one this process holds? Whoever has the
+        # marker now, another process may have had it and saved. The save goes
+        # by this answer; another thread may change lease.behind. Then the
+        # marker, with nothing between it and the first replace: one that
+        # another live process holds, or that cannot be read, refuses the
+        # write, whether or not the lease has a marker of its own. With none
+        # on disk the lease alone decides.
+        behind = (entry.lease is lease
+                  and self._compare_with_disk(entry, lease, retry=True))
+        marker = _marker_state(self._lock_path(conv.meta.id))
+        with _order_lock:
+          refusal = _refusal(entry, lease, marker, behind)
+          if refusal is not None and behind:
+            lease.behind = True        # a poll may have cleared it meanwhile
+          if refusal is None:
+            if snapshot < entry.published or snapshot < entry.floor:
+              if entry.written >= snapshot:
+                return SAVE_SUPERSEDED
+              return SaveRefused(_NEWER_FAILED if snapshot < entry.published
+                                 else _ENDED_LATER)
+            entry.published = snapshot
+            entry.writing += 1
+            entry.attempts.add(stamp)
+        if refusal is None:
+          try:
+            # Messages first: whatever interrupts the pair after this leaves
+            # the new transcript with the metadata that belongs to it.
+            for path in targets:
+              _atomic_replace(pending[0], path)
+              pending.pop(0)
+              with _order_lock:
+                entry.held = stamp
+                entry.attempts.discard(stamp)
+                entry.own_writes += 1
+                if path == targets[0]:
+                  lease.behind = False     # whatever a poll found before this
+            with _order_lock:
+              entry.written = max(entry.written, snapshot)
+              lease.unwritable = False
+          finally:
+            with _order_lock:
+              entry.writing -= 1
+              entry.ended += 1
+              marker_due = _take_marker_due(entry)
+    finally:
+      if marker_due:
+        # A release that arrived during this write left the marker for it to
+        # remove: until now nobody else could be let in.
+        self._drop_marker(entry, conv.meta.id)
+      for tmp in pending:
+        _unlink_quietly(tmp)
+    if refusal is not None:
+      if behind and lease._on_trial:
+        # The marker was put there, and only this comparison could tell that
+        # it may not stay. The next save can be a long time away.
+        self._restore_marker(lease)
+      return self._refuse_save(conv.meta.id, refusal)
     if reindex:
-      self._refresh_index()
+      try:
+        self._refresh_index()
+      except Exception as e:
+        self._index_stale = True
+        self._say("storage: index.json was not updated (%s); the next listing "
+                  "rebuilds it" % e)
+    return SAVE_WRITTEN
 
   def delete(self, conv_id):
     """Delete a conversation's on-disk directory, then reindex.
@@ -273,8 +619,9 @@ class ConversationStorage:
     resolved = conv_dir.resolve()
     if conv_root not in resolved.parents:
       raise Sorry("Refusing to delete outside the chat root: %s" % conv_id)
-    shutil.rmtree(resolved)
-    self._refresh_index()
+    with self._index_lock():
+      shutil.rmtree(resolved)
+      self._refresh_index()
 
   # ---- attachments ---------------------------------------------------------
 
@@ -395,7 +742,403 @@ class ConversationStorage:
   def _lock_path(self, conv_id):
     return self._conv_dir(conv_id) / ".open"
 
-  def acquire_conversation_lock(self, conv_id):
+  def acquire_lease(self, conv_id):
+    """Take the conversation for one owner in this process, with its marker.
+
+    Returns
+    -------
+    status : str
+        ``LOCK_ACQUIRED``, ``LOCK_HELD`` or ``LOCK_UNAVAILABLE``; see
+        ``_take_marker``.
+    lease : Lease or None
+        ``None`` with ``LOCK_HELD``: another process holds the marker, or the
+        conversation already has a live lease in this process, whichever
+        storage object took it. Otherwise a lease. It has no marker in the
+        two cases where a caller may go on with none: a directory that cannot
+        be written (``lease.unwritable``), and a transient failure
+        (``LOCK_UNAVAILABLE``), for which the caller shows its warning. In
+        both, each save under the lease tries to publish the marker again.
+        Without a marker of its own the owner is still refused once another
+        live process has taken the conversation (see ``save_snapshot``). The
+        lease is ``behind`` if this process has not loaded what is on disk;
+        then load the conversation, or load it again, before saving it.
+    """
+    entry = _order_for(self._order_key(conv_id))
+    with _order_lock:
+      if entry.lease is not None or entry.claim is not None:
+        return LOCK_HELD, None
+      entry.claim = "acquiring"        # nobody else while the marker is taken
+      entry.marker_fault = None        # a new owner is told of it once more
+    lease = None
+    status = LOCK_HELD
+    try:
+      status, unwritable = self._take_marker(conv_id)
+      if status != LOCK_HELD:
+        taken = Lease(conv_id, self._order_key(conv_id),
+                      has_marker=(status == LOCK_ACQUIRED and not unwritable),
+                      unwritable=bool(unwritable))
+        self._compare_with_disk(entry, taken)     # a notice for the caller
+        lease = taken
+    finally:
+      with _order_lock:
+        entry.claim = None
+        entry.lease = lease
+    return status, lease
+
+  def release_lease(self, lease):
+    """Give a lease back: revoke it, then remove its marker.
+
+    The lease is revoked first, so no write by that owner can begin, and the
+    floor goes above every number issued under it. The marker is removed
+    next -- unless a write of the conversation is in progress, or an attempt
+    to publish this very marker, in which case its removal is handed to that.
+    Until the marker is gone nobody else, in this process or another, is let
+    in.
+
+    A lease that is no longer the conversation's (an older one, presented by
+    a release that runs late) releases nothing, so it cannot remove the
+    marker of the owner that came after.
+    """
+    if lease is None:
+      return
+    entry = _order_for(lease._key)
+    drop_now = False
+    with _order_lock:
+      current = entry.lease is lease
+      if current:
+        entry.lease = None
+        lease.revoked = True
+        entry.floor = max(entry.floor, entry.issued + 1)
+        if lease.has_marker or entry.publishing:
+          entry.claim = "releasing"
+          if entry.writing or entry.publishing:
+            entry.marker_due = True
+          else:
+            drop_now = True
+    if not current:
+      self._say("storage: a release named a lease that conversation %s no "
+                "longer has; nothing was released" % lease.conv_id)
+      return
+    if drop_now:
+      self._drop_marker(entry, lease.conv_id)
+
+  def defend_lease(self, lease):
+    """Check that the marker behind a live lease is still ours, and put it
+    back if it is not. What a holder asks on its poll.
+
+    A marker that was cleared (an explicit Unlock elsewhere) or never could be
+    written is published again, also for a lease whose directory could not be
+    written (``lease.unwritable``): it may be by now. One that another live
+    process has taken is left alone: the lease stays this owner's, but its
+    writes are refused at the replace for as long as the marker is foreign, and
+    a later call heals it once the other holder is gone. If that one saved the
+    conversation, the lease is ``behind`` from then on: its writes stay refused,
+    and no marker is published for it, until the conversation has been loaded
+    again. This call says so to the holder; each save finds it out for itself.
+    Only while a save of this process is inside its replaces is the marker put
+    back all the same.
+    If the files cannot be read to tell, nothing is published either, and the
+    next call looks again, also with the marker in place. One that was published
+    just before they could not be read stays until then.
+
+    Returns
+    -------
+    str
+        ``LOCK_ACQUIRED`` -- the marker is ours, or could not be read just now,
+        which is inconclusive and never a demotion. Also if there is none, and
+        nobody else has taken the conversation: the directory cannot be
+        written, or the lease is behind or may be.
+        ``LOCK_HELD`` -- another live process holds it, or the lease was given
+        back. ``LOCK_UNAVAILABLE`` -- it could not be written for a transient
+        reason.
+    """
+    if lease is None or lease.revoked:
+      return LOCK_HELD
+    state = _marker_state(self._lock_path(lease.conv_id))
+    if state == _MARKER_UNREADABLE or (
+        state == _MARKER_OURS and lease.has_marker and not lease._on_trial):
+      if lease._compare_due:
+        self._compare_with_disk(_order_for(lease._key), lease)
+      return LOCK_ACQUIRED
+    # This compares as well: another process may have saved while the marker
+    # was not ours.
+    status, _unwritable = self._restore_marker(lease)
+    return LOCK_ACQUIRED if status == _LOCK_WITHHELD else status
+
+  def can_write(self, lease):
+    """Whether the directory behind a live lease can be written now.
+
+    Asked before a save is left out because the lease says ``unwritable``, and
+    by a holder that is about to leave a conversation it could not save so far.
+    The marker is tried again for such a lease, and with it the directory; if
+    the lease is behind, the directory alone. For any other lease the answer
+    costs nothing. File I/O, so no caller holds a lock across this.
+
+    Parameters
+    ----------
+    lease : Lease or None
+
+    Returns
+    -------
+    bool
+        ``False`` if the directory still cannot be written, and without a live
+        lease. ``True`` promises no save: another process may hold the
+        conversation or have saved it, or the disk may have another fault. The
+        save finds that out and reports it.
+    """
+    if lease is None or lease.revoked:
+      return False
+    if not lease.unwritable:
+      return True
+    _status, unwritable = self._restore_marker(lease)
+    return not unwritable
+
+  def first_save(self, conversation):
+    """Take the lease of a new conversation and save it, in that order.
+
+    Every path that creates a conversation comes through here, so that none
+    is on disk, or in the index, before its marker is.
+
+    Returns
+    -------
+    status : str
+    lease : Lease or None
+        As ``acquire_lease``, or ``LOCK_ACQUIRED`` if the save found the
+        marker could be published after all. With ``LOCK_HELD`` nothing was
+        saved. For a directory that cannot be written nothing was saved
+        either, and the lease says so (``lease.unwritable``): the program still
+        starts, and a later save under the lease tries again.
+
+    Raises
+    ------
+    Exception
+        If the save fails after the lease was taken. The lease is released
+        first, which removes the marker it made.
+    """
+    if getattr(conversation.meta, "readonly", False):
+      from libtbx.utils import Sorry
+      raise Sorry("Conversation '%s' is a read-only transcript and cannot be "
+                  "saved." % conversation.meta.id)
+    status, lease = self.acquire_lease(conversation.meta.id)
+    if lease is None or lease.unwritable:
+      return status, lease
+    try:
+      if self.save_snapshot(conversation, lease=lease) != SAVE_WRITTEN:
+        raise OSError("the first save of conversation %s was refused"
+                      % conversation.meta.id)
+    except BaseException:
+      self.release_lease(lease)
+      raise
+    return (LOCK_ACQUIRED if lease.has_marker else status), lease
+
+  def _lacks_marker(self, lease):
+    """Whether a save under a live lease has a marker to publish first: there
+    was none for the lease so far, or the one we had is gone. Also if it is not
+    settled yet that the marker we have may stay. If there is one that another
+    live process holds, or that cannot be read, the save is refused for it, and
+    nothing is tried here."""
+    if lease.revoked:
+      return False
+    return not lease.has_marker or lease._on_trial or _marker_state(
+      self._lock_path(lease.conv_id)) in (_MARKER_ABSENT, _MARKER_STALE)
+
+  def _restore_marker(self, lease):
+    """Try to publish the marker of a live lease that has none on disk.
+
+    For a save and for a holder's poll, each on its own thread, under no lock.
+    The lease can be given back meanwhile. The marker is then removed again
+    here, and nobody else is let in before that (see ``release_lease``).
+
+    A lease that is behind gets no marker, nor does one of which that cannot be
+    told now, except while a save of ours is inside its replaces (see
+    ``_settle_marker``). This compares before the attempt. Another process can
+    take the conversation, save it and leave between that and the marker, so it
+    compares once more with the marker in place. Until that says that the lease
+    may keep it, the marker is on trial, and ``_settle_marker`` decides.
+
+    ``lease.unwritable`` is cleared if this attempt wrote in the directory, and
+    by nothing else here. It is not set: a lease that could save so far goes on
+    to a save that fails and says so.
+
+    Returns
+    -------
+    status : str
+    unwritable : bool or None
+        As ``_take_marker``; ``_LOCK_WITHHELD`` also for a marker that was
+        taken back. If the lease was given back, ``LOCK_HELD`` and ``True``:
+        there is nothing to write under it.
+    """
+    entry = _order_for(lease._key)
+    with _order_lock:
+      if entry.lease is not lease:
+        return LOCK_HELD, True
+      entry.publishing += 1
+    status, unwritable = LOCK_UNAVAILABLE, None
+    try:
+      if lease._compare_due or not lease.behind:   # else it is known
+        self._compare_with_disk(entry, lease)
+      status, unwritable = self._take_marker(lease.conv_id)
+      ours = status == LOCK_ACQUIRED and not unwritable
+      if ours:
+        self._compare_with_disk(entry, lease)
+      if ours or lease._on_trial:
+        if self._settle_marker(entry, lease) and ours:
+          status = _LOCK_WITHHELD
+    finally:
+      with _order_lock:
+        entry.publishing -= 1
+        if entry.lease is not lease:
+          status, unwritable = LOCK_HELD, True
+        elif unwritable is False:
+          lease.unwritable = False
+          entry.marker_fault = None    # the next failure is news
+          if status == LOCK_ACQUIRED:
+            lease.has_marker = True
+        marker_due = _take_marker_due(entry)
+      if marker_due:
+        self._drop_marker(entry, lease.conv_id)
+    return status, unwritable
+
+  def _settle_marker(self, entry, lease):
+    """Decide about a marker on trial: one of ours that is on disk, or was,
+    while it was not known that ``lease`` may have it.
+
+    It is taken back if the lease is behind, and only then: it would keep out
+    the one who has the newer transcript. If the files could not be read to
+    tell, it stays.
+
+    While a save of ours is inside its replaces the marker is ours to hold,
+    whatever was found on disk: another process that is let in then would have
+    its save written over when they go through. So it stays here, and
+    ``_take_marker`` puts it back if it is gone.
+
+    The next attempt decides again, as it does if the marker could not be
+    removed.
+
+    Returns
+    -------
+    bool
+        Whether the marker was taken back.
+    """
+    with _order_lock:
+      take_back = lease.behind and not entry.writing
+      lease._on_trial = lease.behind or lease._compare_due
+    if not take_back or not self._remove_our_marker(lease.conv_id):
+      return False
+    with _order_lock:
+      lease._on_trial = False
+    return True
+
+  def _compare_with_disk(self, entry, lease, retry=False):
+    """Set ``lease.behind``: whether the transcript on disk is another one than
+    this process last loaded or saved.
+
+    One of a save of ours that raised is ours all the same. If it is found on
+    disk, it is the one this process holds from then on.
+
+    The numbers of our next saves go on above both files' at the same time.
+    Files that carry no token are told apart, and paired, by the number alone.
+
+    Parameters
+    ----------
+    entry : _ConversationOrder
+    lease : Lease
+    retry : bool, optional
+        For ``_read_json``. A save, which decides by this, waits for a file
+        that is in use; the others only pass it on, and may be on the GUI's
+        thread.
+
+    Returns
+    -------
+    bool or None
+        The answer, for the caller to go by: ``lease.behind`` is the holder's
+        notice, and another thread may change it. ``None`` if the files could
+        not be read; ``lease.behind`` is then what it was, and the comparison
+        is still due.
+    """
+    conv_dir = self._conv_dir(lease.conv_id)
+    with _order_lock:
+      own_writes, held, ended = entry.own_writes, entry.held, entry.ended
+    try:
+      on_disk, highest = _transcript_on_disk(conv_dir, retry)
+    except OSError:
+      with _order_lock:
+        lease._compare_due = True
+      return None
+    with _order_lock:
+      strange = on_disk is not None and not entry.is_ours(on_disk)
+    # A process that holds no transcript of it yet loads it next, and finds out
+    # by that.
+    if held is not None and strange \
+       and _is_damaged(conv_dir / "messages.json"):
+      on_disk = None
+    with _order_lock:
+      # A save to come was issued a number above the last one published here.
+      entry.base = max(entry.base, highest - entry.published)
+      behind = on_disk is not None and not entry.is_ours(on_disk)
+      # If a save of ours replaced the messages meanwhile, what was read is no
+      # longer there, and that save has made the comparison. Never so in a
+      # save, which has the write lock.
+      if entry.own_writes == own_writes:
+        lease.behind = behind
+      # A save that raised and is on disk, or one still inside its replace. Not
+      # if something else was loaded or saved since the file was read: then that
+      # is held, and it is the later one.
+      if on_disk in entry.attempts and entry.held == held != on_disk:
+        entry.held = on_disk
+      # What is found while a save of ours is inside its replaces is out of date
+      # when that save is over, and that may be so by now.
+      lease._compare_due = behind and (
+        entry.writing > 0 or entry.ended != ended)
+    return behind
+
+  def _note_loaded(self, entry, stamp, own_writes):
+    """A load that began when ``entry.own_writes`` was ``own_writes`` returns
+    the snapshot with this ``_Stamp``."""
+    with _order_lock:
+      entry.base = max(entry.base, stamp.number - entry.published)
+      if entry.own_writes == own_writes:       # else our save is the later one
+        entry.held = stamp
+      lease = entry.lease
+    if lease is not None:
+      # Another process may have saved since the file was read.
+      self._compare_with_disk(entry, lease, retry=True)
+
+  def _refuse_save(self, conv_id, refusal):
+    """Log a refusal, one of ``_refusal``'s, and return it to the writer."""
+    logged, reason = refusal
+    self._say("storage: a save of conversation %s %s; nothing was written"
+              % (conv_id, logged))
+    return SaveRefused(reason)
+
+  def _drop_marker(self, entry, conv_id):
+    """Remove our marker for a released lease and let the next owner in."""
+    try:
+      self._remove_our_marker(conv_id)
+    finally:
+      with _order_lock:
+        entry.claim = None
+
+  def _remove_our_marker(self, conv_id):
+    """Best effort. A marker of anybody else stays. Returns whether none of
+    ours is left, as far as can be told: one that is there and cannot be read
+    may be ours.
+
+    One thread at a time does this for a conversation. A poll and a save can
+    both have decided to take the marker back. When the first of them has
+    removed it, another process can take the conversation, and the second one
+    then looks at the marker of that one.
+    """
+    p = self._lock_path(conv_id)
+    with _order_for(self._order_key(conv_id)).marker_lock:
+      try:
+        if _marker_state(p) == _MARKER_OURS:
+          p.unlink()
+      except OSError:
+        pass
+    return _marker_state(p) not in (_MARKER_OURS, _MARKER_UNREADABLE)
+
+  def _take_marker(self, conv_id):
     """Try to publish this process's ``.open`` marker for a conversation.
 
     Two phenix.agent processes on one project must not both drive a single
@@ -410,60 +1153,87 @@ class ConversationStorage:
     BEST-EFFORT on network filesystems. The steal path is classify-then-rename,
     with no atomic compare-and-swap on NFS/SMB, so a transient EIO/ESTALE at the
     wrong instant plus a concurrent holder can still let two writers through a
-    narrow window -- an inherent limit, not a bug to keep chasing. The real
-    data-loss vector is the whole-file-clobbering ``save``; the backstop is that
-    the lock is advisory -- a holder republishes a marker cleared from under it,
-    and the explicit Unlock frees a genuinely dead holder's marker.
-    Eliminating it would take a non-clobbering ``save`` (concurrent-modification
-    detection); accepted as-is -- this residual network-FS race is out of scope
-    for the concurrent-session workflows we support.
+    narrow window -- an inherent limit, not a bug to keep chasing. The backstop
+    is that a holder republishes a marker cleared from under it, and the
+    explicit Unlock frees a genuinely dead holder's marker.
+
+    For an owner that is just taking the conversation, which loads it next, and
+    for a live lease that has no marker. If that lease is behind, or may be,
+    nothing is published, unless a save of ours is inside its replaces (see
+    ``_settle_marker``); where it says ``unwritable``, whether the directory
+    can be written is still tried, with a temporary file alone.
 
     Likewise on WINDOWS a concurrent marker read (another window's 2s sidebar
     lock scan) can briefly block the stale-marker steal (``os.rename`` below) or a
-    ``release`` (``os.unlink``) -- CPython opens without ``FILE_SHARE_DELETE`` --
+    release (``os.unlink``) -- CPython opens without ``FILE_SHARE_DELETE`` --
     surfacing as a transient ``LOCK_UNAVAILABLE`` or a momentarily un-cleared
     marker, both healed by the next poll / acquire. (The whole-file ``save`` /
     autosave replace is retried instead; see ``_atomic_replace``.)
 
     Returns
     -------
-    str
-        ``LOCK_ACQUIRED`` -- we now hold it (or already did, or the dir is
-        permanently unwritable, so there is nothing to coordinate and launch
-        must still proceed); ``LOCK_HELD`` -- another live process holds it (here
-        or on another host); ``LOCK_UNAVAILABLE`` -- the marker could not be
-        written for a TRANSIENT reason (ENOSPC/EIO/ESTALE/...), so the caller
-        should proceed with a warning rather than skip or silently claim it.
+    status : str
+        ``LOCK_ACQUIRED`` -- the marker is ours, or the dir is permanently
+        unwritable, so there is nothing to coordinate and launch must still
+        proceed; ``LOCK_HELD`` -- another live process holds it (here or on
+        another host); ``LOCK_UNAVAILABLE`` -- the marker could not be written
+        for a TRANSIENT reason (ENOSPC/EIO/ESTALE/...), so the caller should
+        proceed with a warning rather than skip or silently claim it;
+        ``_LOCK_WITHHELD`` -- none was tried, for a live lease that is behind.
+    unwritable : bool or None
+        Whether the directory cannot be written by us. ``True`` after an error
+        that is permanent: with ``LOCK_ACQUIRED`` there is no marker then, and
+        ``LOCK_HELD`` can come with it as well, from a project that is mounted
+        read-only here and open on another host. ``False`` if this attempt has
+        written in it, the marker or its temporary file. ``None`` if there is
+        no telling: the attempt ended in a passing error, or none was made.
     """
     p = self._lock_path(conv_id)
     try:
       self._conv_dir(conv_id).mkdir(parents=True, exist_ok=True)
     except OSError as e:
-      print("storage: open-marker dir unavailable for %s (%s)"
-            % (conv_id, e), file=self.log)
-      return LOCK_ACQUIRED if _permanent_errno(e) else LOCK_UNAVAILABLE
+      self._log_marker_fault(
+        conv_id, "open-marker dir unavailable for %s (%s)", e)
+      denied = _permanent_errno(e) or None
+      return (LOCK_ACQUIRED if denied else LOCK_UNAVAILABLE), denied
+    entry = _order_for(self._order_key(conv_id))
+    with _order_lock:
+      lease = entry.lease                  # None for one that is being taken
+      withheld = (lease is not None and not entry.writing
+                  and (lease.behind or lease._compare_due))
+    if withheld:
+      denied = None
+      if lease.unwritable:
+        try:
+          _unlink_quietly(_write_tmp(p, "w", lambda fh: None))
+          denied = False
+        except OSError as e:
+          self._log_marker_fault(conv_id, _NOT_PUBLISHED, e)
+          denied = _permanent_errno(e) or None
+      return (LOCK_HELD if _marker_state(p) in _HELD_STATES
+              else _LOCK_WITHHELD), denied
     steal_blocked = False                  # a non-ENOENT steal error occurred
     for _ in range(3):                     # retries after stealing a stale marker
       published = self._publish_marker(p)
       if published is True:
-        return LOCK_ACQUIRED
+        return LOCK_ACQUIRED, False
       if published is not False:           # an OSError -> couldn't write it
         # A live holder trumps a write error: report HELD, not UNAVAILABLE, so
         # restore-on-unavailable can't restore a held conversation. The recheck
         # read can ITSELF fault (EIO/ESTALE) -- UNREADABLE is inconclusive, so
         # treat it as possibly-held too rather than fire UNAVAILABLE blind.
+        denied = _permanent_errno(published) or None
         if _marker_state(p) in _HELD_STATES:
-          return LOCK_HELD
-        print("storage: could not publish open marker for %s (%s)"
-              % (conv_id, published), file=self.log)
-        return (LOCK_ACQUIRED if _permanent_errno(published)
-                else LOCK_UNAVAILABLE)
-      # published is False: the marker already exists -- inspect the holder.
+          return LOCK_HELD, denied
+        self._log_marker_fault(conv_id, _NOT_PUBLISHED, published)
+        return (LOCK_ACQUIRED if denied else LOCK_UNAVAILABLE), denied
+      # published is False: our temporary file was written, and the marker
+      # already exists -- inspect the holder.
       state = _marker_state(p)
       if state == _MARKER_OURS:
-        return LOCK_ACQUIRED
+        return LOCK_ACQUIRED, False
       if state in _HELD_STATES:
-        return LOCK_HELD                   # held, or a read we couldn't resolve
+        return LOCK_HELD, False            # held, or a read we couldn't resolve
       if state == _MARKER_ABSENT:
         continue                           # vanished between link and read; retry
       # _MARKER_STALE (dead PID or corrupt): steal atomically. Rename aside so of
@@ -482,7 +1252,7 @@ class ConversationStorage:
       # fails transiently we drop the aside copy: the peer's lock is already off
       # `p` the instant the rename succeeded, so no restore path can fully
       # recover it -- inherent to classify-then-rename without atomic CAS (see
-      # the best-effort note on acquire); not chased further.
+      # the best-effort note in the docstring above); not chased further.
       if _marker_state(steal) != _MARKER_STALE:
         try:
           os.replace(str(steal), str(p))
@@ -491,7 +1261,20 @@ class ConversationStorage:
         continue
       _unlink_quietly(steal)
       continue                             # genuine stale steal; retry publish
-    return LOCK_UNAVAILABLE if steal_blocked else LOCK_HELD
+    return (LOCK_UNAVAILABLE if steal_blocked else LOCK_HELD), False
+
+  def _log_marker_fault(self, conv_id, text, exc):
+    """Log why a marker could not be written, unless the last attempt for this
+    owner failed in the same way: every save tries again, and a directory that
+    stays unwritable is no news. The error itself names another temporary file
+    each time, so it is its number that is compared."""
+    entry = _order_for(self._order_key(conv_id))
+    fault = (text, exc.errno)
+    with _order_lock:
+      known = entry.marker_fault == fault
+      entry.marker_fault = fault
+    if not known:
+      self._say("storage: " + text % (conv_id, exc))
 
   def _publish_marker(self, p):
     """Atomically publish our marker at ``p`` with full content: write it to a
@@ -556,26 +1339,18 @@ class ConversationStorage:
   def clear_conversation_lock(self, conv_id):
     """Unconditionally remove this conversation's ``.open`` marker, whoever holds
     it -- the user's explicit 'Unlock', taken knowing the conversation may be
-    live in another window (both would then write, risking corruption). The
-    conversation is left LOCK-FREE; this window re-locks it only if the user
+    live in another window. That does not give it two writers. A holder that is
+    still alive goes on saving, and puts its marker back with its next save, a
+    window with its next poll. If another process takes the conversation before
+    that, that one is the writer and the former holder's saves are refused (see
+    ``save_snapshot``). The former holder can get the conversation back when
+    the other has gone. If the other saved it, the former holder cannot save
+    until it has loaded the conversation again (``Lease.behind``): what it
+    adds before that does not reach the disk, and it puts no marker back that
+    would keep the other one out. The conversation is left
+    LOCK-FREE, and can be deleted; this window locks it only if the user
     switches to it. Best-effort; never raises."""
     _unlink_quietly(self._lock_path(conv_id))
-
-  def release_conversation_lock(self, conv_id):
-    """Remove this process's ``.open`` marker (leaves one owned by another live
-    process, or one on a different host, untouched). Best-effort; never
-    raises."""
-    p = self._lock_path(conv_id)
-    try:
-      # Narrow accepted race: if another window unlocks this conversation and a
-      # third re-acquires it between this classify and the unlink, we could
-      # delete that fresh marker. Left as-is -- sub-millisecond, and re-locking
-      # on the next switch/poll heals it. (_marker_state == OURS implies the
-      # file exists; a vanish before unlink is caught below.)
-      if _marker_state(p) == _MARKER_OURS:
-        p.unlink()
-    except OSError:
-      pass
 
   def is_conversation_locked_by_other(self, conv_id):
     """True if another LIVE process holds this conversation's ``.open`` marker --
@@ -586,21 +1361,11 @@ class ConversationStorage:
     return _marker_state(self._lock_path(conv_id)) in _HELD_STATES
 
   def own_lock_intact(self, conv_id):
-    """True if this conversation's ``.open`` marker still exists AND is ours. A
-    holder checks this right after acquiring to learn whether it established a
-    real on-disk marker to defend (a read-only dir yields ACQUIRED with no
-    marker, so this is False -- there is nothing to coordinate or republish)."""
+    """True if this conversation's ``.open`` marker exists AND is ours. False
+    in a directory that cannot be written, where a lease comes with no marker.
+    A holder does not go by this: it asks ``defend_lease``, which also puts a
+    marker back that is gone."""
     return _marker_state(self._lock_path(conv_id)) == _MARKER_OURS
-
-  def own_marker_needs_republish(self, conv_id):
-    """True if our ``.open`` marker is neither present-and-ours NOR unreadable --
-    i.e. ABSENT (cleared by an Unlock elsewhere) or held by someone else, so a
-    holder that established a real marker should try to re-establish it. An
-    UNREADABLE fault reading our OWN marker returns False: it is inconclusive, so
-    a live session is never demoted on a transient fault reading its own marker
-    (the next poll re-checks once the fault clears)."""
-    return _marker_state(self._lock_path(conv_id)) not in (
-      _MARKER_OURS, _MARKER_UNREADABLE)
 
   # ---- internal ------------------------------------------------------------
 
@@ -651,33 +1416,132 @@ class ConversationStorage:
   def _conv_dir(self, conv_id):
     return self.root / "conversations" / _safe_segment(conv_id, "conversation")
 
+  def _order_key(self, conv_id, resolve=True):
+    """What a conversation is known by in the tables this process keeps: the
+    real path of its directory, so two storage objects, two paths to one
+    project, or two spellings of one, meet in one entry.
+
+    The conversations directory is resolved once for this object, by the
+    first caller that may touch the filesystem. With ``resolve=False`` nothing
+    is resolved and ``None`` comes back until some other call has done it.
+    """
+    if self._order_root is None and not resolve:
+      return None
+    return os.path.join(self._real_root(),
+                        _safe_segment(conv_id, "conversation"))
+
+  def _real_root(self):
+    """The real path of the conversations directory, resolved once (see
+    ``_known_root``)."""
+    if self._order_root is None:
+      self._order_root = _known_root(str(self.root / "conversations"))
+    return self._order_root
+
+  def _index_lock(self):
+    """The lock over this chat root's index (see the module docstring): one
+    for all storage objects on the root. A thread that holds it can take it
+    again, as a delete does to refresh the index."""
+    root = self._real_root()
+    with _order_lock:
+      return _index_locks[root]
+
+  def _index_misses_a_directory(self, data):
+    """Whether ``conversations/`` holds an entry the cached index neither
+    lists nor has recorded as holding no conversation."""
+    try:
+      names = set(os.listdir(str(self.root / "conversations")))
+    except OSError:
+      return False
+    known = set(data.get("unlisted", []))
+    for row in data.get("conversations", []):
+      known.add(str(row.get("id", "")).partition(_VIEW_SEP)[0])
+    return bool(names - known)
+
+  def _cached_metas(self, data, written):
+    """The metadata a cached index lists.
+
+    Parameters
+    ----------
+    data : dict
+        The parsed ``index.json``.
+    written : int
+        When that file was written (``st_mtime_ns``). Only a conversation
+        whose directory changed since then is looked at: if its two files
+        disagree, the copy in the messages takes the place of the cached row,
+        as it takes the place of ``meta.json`` in ``load``. A row with no
+        such directory stays as it is cached, and so does one whose id can
+        name none (a conversation that was shared or edited by hand).
+
+    Returns
+    -------
+    list of ConversationMeta
+    """
+    from libtbx.utils import Sorry
+    metas = []
+    for row in data.get("conversations", []):
+      if _VIEW_SEP not in str(row["id"]):
+        try:
+          conv_dir = self._conv_dir(row["id"])
+          changed = os.stat(str(conv_dir)).st_mtime_ns >= written
+        except (OSError, ValueError, Sorry):
+          # ValueError: a name the file system cannot be asked for.
+          changed = False
+        if changed:
+          head = _messages_head(conv_dir)
+          try:
+            doc = _paired_meta(conv_dir, head)
+          except (OSError, ValueError):
+            doc = None                 # no telling: the cached row stays
+          if doc is not None and doc is head.get("meta"):
+            row = doc
+      metas.append(_meta_from_dict(row))
+    return metas
+
   def _refresh_index(self):
     """Re-derive the index from on-disk conversations and write it.
 
     Done as a full rewrite rather than an incremental update; the index
     is small enough that this is simpler.
     """
-    self._ensure_root()
-    self._write_index(self._scan_conversation_metas())
+    with self._index_lock():
+      self._ensure_root()
+      self._write_index(self._scan_conversation_metas())
+      self._index_stale = False
 
   def _rebuild_index(self):
-    metas = self._scan_conversation_metas()
-    if metas:
-      self._ensure_root()
-      self._write_index(metas)
-    return metas
+    with self._index_lock():
+      metas = self._scan_conversation_metas()
+      if metas:
+        try:
+          self._ensure_root()
+          self._write_index(metas)
+          self._index_stale = False
+        except OSError as e:
+          # The listing is right whether or not it could be cached.
+          self._say("storage: index.json could not be written (%s)" % e)
+      return metas
 
   def _write_index(self, metas):
     """Atomically (re)write index.json from the given conversation metas.
 
     Single index writer shared by _refresh_index (unconditional) and
     _rebuild_index (only when on-disk conversations exist); callers own the
-    _ensure_root() precondition.
+    _ensure_root() precondition, and hold the index lock since before the scan
+    that found the metas.
     """
+    # Entries of conversations/ that hold no conversation (a marker and
+    # nothing else, a stray file) are recorded, so that their presence does
+    # not send every later listing back to a full scan.
+    listed = set(str(m.id).partition(_VIEW_SEP)[0] for m in metas)
+    try:
+      names = set(os.listdir(str(self.root / "conversations")))
+    except OSError:
+      names = set()
     _atomic_write_json(self.root / "index.json", {
       "schema_version": _SCHEMA_VERSION,
       "views_generation": _VIEWS_GENERATION,
       "conversations": [_meta_to_dict(m) for m in metas],
+      "unlisted": sorted(names - listed),
     })
 
   def _scan_conversation_metas(self):
@@ -687,13 +1551,18 @@ class ConversationStorage:
     out = []
     for conv_dir in sorted(conv_root.iterdir()):
       meta_path = conv_dir / "meta.json"
-      if not meta_path.exists():
-        continue
       try:
-        out.append(_meta_from_dict(_read_json(meta_path)))
+        # As load does: a save that was interrupted between its two replaces
+        # leaves its metadata in the messages only. After a first save there
+        # is no metadata file at all. The messages are opened only for that
+        # comparison, so nobody waits for a file that is in use: without it
+        # the row is what meta.json says.
+        out.append(_meta_from_dict(_paired_meta(
+          conv_dir, _messages_head(conv_dir))))
+      except (FileNotFoundError, NotADirectoryError):
+        continue                       # holds no conversation
       except Exception as e:
-        print("storage: skipping unreadable %s (%s)"
-              % (meta_path, e), file=self.log)
+        self._say("storage: skipping unreadable %s (%s)" % (meta_path, e))
         # A conversation whose meta is unreadable still gets its subagents
         # listed below: the child transcripts are separate files and are
         # readable on their own, and losing a review because its parent's
@@ -723,7 +1592,7 @@ class ConversationStorage:
         record = _subagent_from_dict(_read_json(path))
         out.append(self._subagent_view_meta(conv_dir.name, record))
       except Exception as e:
-        print("storage: skipping unreadable %s (%s)" % (path, e), file=self.log)
+        self._say("storage: skipping unreadable %s (%s)" % (path, e))
     return out
 
   def _subagent_view_meta(self, parent_id, record):
@@ -738,6 +1607,404 @@ class ConversationStorage:
       updated_at=record.finished_at or record.started_at,
       readonly=True,
     )
+
+
+# ---- snapshot order and ownership --------------------------------------------
+
+class Lease:
+  """One owner's hold on a conversation, within this process.
+
+  Made by ``ConversationStorage.acquire_lease`` and handed on only by whoever
+  holds it: no call returns the current lease of a conversation, so a writer
+  that starts late cannot pick up the next owner's.
+
+  Attributes
+  ----------
+  conv_id : str
+  has_marker : bool
+      Whether an ``.open`` marker of ours was published for the lease. A lease
+      that came without one gets it from the next save or poll that can write
+      it. Stays true if an Unlock clears the marker; they put it back, unless
+      the lease is ``behind``. Also true for one that was to be taken back, and
+      could not be removed.
+  unwritable : bool
+      The directory could not be written when the lease was taken, and nothing
+      was written there since, no save and nothing of a marker. A supported
+      case: the program runs and saves nothing. The directory may be well again
+      before that shows, so ask ``ConversationStorage.can_write`` before a save
+      is left out for this.
+  revoked : bool
+      Set by ``release_lease``. A revoked lease writes nothing.
+  behind : bool
+      The transcript on disk is not the one this process last loaded or saved:
+      another process saved the conversation since, or this one never loaded
+      it. A save of this process that raised, and is on disk all the same, is
+      its own. Nothing is written then, so that an older transcript cannot
+      replace a newer one. This is the notice of it, for a holder to look at.
+      It is brought up to date by ``acquire_lease``, by ``defend_lease`` when it
+      finds the marker gone or the last comparison could not be made, and by
+      every save, also one on a worker's thread; each save decides by its own
+      comparison. A lease that is behind and has no marker on disk gets none,
+      except while a save of this process is inside its replaces. When that
+      save has replaced the messages the lease is not behind: it was found so
+      before. One ``ConversationStorage.load`` of the conversation clears it,
+      whatever is on disk; the caller goes on with what that returns.
+  """
+
+  def __init__(self, conv_id, key, has_marker, unwritable):
+    self.conv_id = conv_id
+    self._key = key
+    self.has_marker = has_marker
+    self.unwritable = unwritable
+    self.revoked = False
+    self.behind = False
+    self._compare_due = False          # another look at the files is owed: the
+                                       # last one failed, or found another
+                                       # transcript which a save of ours was
+                                       # replacing just then
+    self._on_trial = False             # our marker may be on disk, and it is
+                                       # not settled that it may stay
+
+
+class _ConversationOrder:
+  """What this process knows about one conversation: the order of its saves
+  and who owns it."""
+
+  def __init__(self):
+    self.issued = 0                    # the last number handed out
+    self.published = 0                 # the last number a save was let through
+    self.floor = 0                     # the lowest number still accepted
+    self.written = 0                   # the newest number wholly on disk
+    self.base = 0                      # number on disk less the one issued here
+    self.held = None                   # _Stamp of the messages we last loaded
+                                       # or saved; None: neither so far
+    self.attempts = set()              # _Stamps of saves of ours that may be
+                                       # on disk and were not reported to be:
+                                       # one is inside its replace of the
+                                       # messages, or that replace raised
+    self.own_writes = 0                # files our saves have replaced
+    self.write_lock = threading.Lock()
+    self.marker_lock = threading.Lock()
+    self.lease = None                  # the one live lease, or None
+    self.claim = None                  # "acquiring" / "releasing": nobody else
+    self.writing = 0                   # saves between their check and the end
+    self.ended = 0                     # saves that have come to that end
+    self.publishing = 0                # attempts at the live lease's marker
+    self.marker_due = False            # a release left the marker to the last
+                                       # of those two
+    self.marker_fault = None           # how the last attempt failed, if it did
+
+  def is_ours(self, on_disk):
+    """Whether the transcript with this ``_Stamp`` is the one this process
+    holds, or one that it attempted to save. Under the order lock.
+
+    A stamp with no token is compared by its number with the one we hold.
+    None of the attempts can be meant by it: those have a token.
+    """
+    if on_disk.token is None:
+      return self.held is not None and on_disk.number == self.held.number
+    return on_disk == self.held or on_disk in self.attempts
+
+
+# The order lock. It covers every _ConversationOrder's numbers and lease and the
+# two tables themselves, and is never held across file I/O.
+_order_lock = threading.Lock()
+_orders = {}                           # order key -> _ConversationOrder
+_index_locks = {}                      # _known_root -> index lock
+
+
+def _order_for(key):
+  with _order_lock:
+    entry = _orders.get(key)
+    if entry is None:
+      entry = _orders[key] = _ConversationOrder()
+    return entry
+
+
+def _take_marker_due(entry):
+  """Whether the marker that a release left is the caller's to remove, now that
+  its save or its attempt at the marker has ended. Under the order lock; it is
+  asked once and answered once."""
+  due = entry.marker_due and not entry.writing and not entry.publishing
+  if due:
+    entry.marker_due = False
+  return due
+
+
+class SaveRefused(str):
+  """``SAVE_REFUSED`` as ``save_snapshot`` returns it: equal to the constant,
+  and it says why.
+
+  Attributes
+  ----------
+  reason : str
+      Why nothing was written, for the user. To follow "not saved: ", so with
+      no capital and no full stop. What to do about it depends on the program
+      that reads it, and is not said.
+  """
+
+  def __new__(cls, reason):
+    self = super().__new__(cls, SAVE_REFUSED)
+    self.reason = reason
+    return self
+
+
+# Reasons for the user (SaveRefused.reason) that are used in more than one
+# place, or beside _refusal. The log has no line for the last two, a save that
+# others overtook: mostly that is an autosave, and its turn has ended.
+_SAVED_ELSEWHERE = ("another phenix.agent saved this conversation since it was "
+                    "opened here")
+_NEWER_FAILED = "a newer save of the conversation from this session has failed"
+_ENDED_LATER = ("another turn of the conversation ended after this one, and is "
+                "not on disk either")
+
+
+def _no_lease(lease):
+  """Why a save with no live lease on the conversation is refused; see
+  ``_refusal``."""
+  if lease is None:
+    return ("presented no lease",
+            "this session does not hold the conversation")
+  return ("presented a lease that is no longer the conversation's",
+          "this session no longer holds the conversation")
+
+
+def _refusal(entry, lease, marker, behind):
+  """Why a save that presents ``lease`` may not be made, or ``None``.
+
+  Returns two texts: what the log says of the save, and the ``reason`` of
+  ``SaveRefused``.
+
+  Parameters
+  ----------
+  entry : _ConversationOrder
+  lease : Lease
+  marker : str
+      What ``_marker_state`` said of the conversation's marker just now.
+  behind : bool or None
+      What ``_compare_with_disk`` answered to this save before that.
+  """
+  if entry.lease is not lease:
+    return _no_lease(lease)
+  if marker == _MARKER_LIVE:
+    return ("came while another live process holds the conversation",
+            "%s, and still has it open" % _SAVED_ELSEWHERE if behind else
+            "the conversation is open in another phenix.agent, and only that "
+            "one can save it")
+  if marker in _HELD_STATES:
+    return ("came while the conversation's marker cannot be read",
+            "the conversation's lock file (.open) cannot be read, so another "
+            "phenix.agent may have it open")
+  if behind is None:
+    return ("came while the conversation's files cannot be read, and another "
+            "process may have saved it",
+            "the conversation's files cannot be read, so another phenix.agent "
+            "may have saved it")
+  if behind:
+    return ("came after another process saved the conversation, which has to "
+            "be loaded again first", _SAVED_ELSEWHERE)
+  return None
+
+
+def _known_root(path):
+  """The one name a ``conversations`` directory has in this process's tables:
+  its real path, in the spelling that came first.
+
+  A file system may take two spellings for one directory, in upper and lower
+  case or in two Unicode forms, and ``realpath`` keeps the one it was given.
+  So a path that differs from a known one in no more than that is asked
+  whether it is the same directory. One that does not exist yet has only its
+  own spelling. On Windows ``normcase`` has made one name of two that differ
+  in case, before anything is asked.
+  """
+  root = os.path.normcase(os.path.realpath(path))
+  with _order_lock:
+    alike = [] if root in _index_locks else [
+      known for known in _index_locks if _folded(known) == _folded(root)]
+  for known in alike:
+    try:
+      if os.path.samefile(known, root):
+        return known
+    except OSError:
+      pass
+  with _order_lock:
+    _index_locks.setdefault(root, threading.RLock())
+  return root
+
+
+def _folded(path):
+  return unicodedata.normalize("NFC", path.casefold())
+
+
+def _paired_meta(conv_dir, messages_doc):
+  """The metadata document that belongs to a ``messages.json``: the one of
+  ``meta.json``, or the copy in the messages.
+
+  ``meta.json`` counts when it is of the same save (see ``_same_save``), or
+  when the messages carry no copy (files written before the pair existed).
+  Otherwise the save that wrote the messages was interrupted before it replaced
+  ``meta.json``, or never wrote one, or another save has replaced it since the
+  messages were read. The file is read once, and what is returned is what was
+  compared.
+
+  Parameters
+  ----------
+  conv_dir : pathlib.Path
+  messages_doc : dict
+      ``messages.json``, or as much of it as ``_messages_head`` reads.
+
+  Returns
+  -------
+  dict
+      The very object ``messages_doc["meta"]`` where the copy counts.
+
+  Raises
+  ------
+  OSError, ValueError
+      If there is a ``meta.json`` that cannot be read, or neither it nor a
+      copy.
+  """
+  copy = messages_doc.get("meta") if isinstance(messages_doc, dict) else None
+  if not isinstance(copy, dict):
+    copy = None
+  try:
+    meta_doc = _read_json(conv_dir / "meta.json")
+  except FileNotFoundError:
+    if copy is None:
+      raise
+    return copy
+  if copy is None or (isinstance(meta_doc, dict)
+                      and _same_save(_stamp_of(meta_doc),
+                                     _stamp_of(messages_doc))):
+    return meta_doc
+  return copy
+
+
+#: Which save a document is of: its snapshot number, and the token made for that
+#: save alone. The token is None in a document from before there were tokens.
+_Stamp = collections.namedtuple("_Stamp", "number token")
+
+
+def _stamp_of(doc):
+  token = doc.get("snapshot_token") if isinstance(doc, dict) else None
+  return _Stamp(_number_of(doc),
+                token if token and isinstance(token, str) else None)
+
+
+def _same_save(a, b):
+  """Whether two files of one directory are of one save: by the token if both
+  have one, else by the number."""
+  if a.token is None or b.token is None:
+    return a.number == b.number
+  return a.token == b.token
+
+
+def _number_of(doc):
+  """The snapshot number a document carries; 0 for one from before there
+  were numbers, and for a number that is no finite integer."""
+  number = doc.get("snapshot") if isinstance(doc, dict) else None
+  if isinstance(number, float) and number.is_integer():
+    return int(number)
+  if isinstance(number, int) and not isinstance(number, bool):
+    return number
+  return 0
+
+
+def _transcript_on_disk(conv_dir, retry):
+  """Which transcript is on disk, by its stamp.
+
+  Returns
+  -------
+  on_disk : _Stamp or None
+      That of ``messages.json``, or that of ``meta.json`` where the messages
+      are there and cannot be opened or read. ``None`` for no transcript:
+      there is no ``messages.json``, or it is no JSON, which nobody can load
+      and a save may write over.
+  highest : int
+      The higher one of the two files' numbers.
+
+  Raises
+  ------
+  OSError
+      If the messages cannot be opened or read, and ``meta.json`` does not
+      tell.
+  """
+  try:
+    of_meta = _stamp_in(conv_dir / "meta.json", json.load, retry)
+  except (OSError, ValueError):
+    of_meta = None
+  try:
+    on_disk = _stamp_in(
+      conv_dir / "messages.json", _parse_messages_head, retry)
+  except ValueError:
+    on_disk = None
+  except OSError:
+    if of_meta is None:
+      raise
+    on_disk = of_meta
+  return on_disk, max(
+    [0] + [stamp.number for stamp in (on_disk, of_meta) if stamp is not None])
+
+
+def _is_damaged(path):
+  """Whether a ``messages.json`` opens and is no JSON. Its head, which has the
+  stamp, can be whole where the rest is cut off. The file is read to its end,
+  so this is asked only of a transcript that is not ours."""
+  try:
+    _read_json(path, retry=False)
+  except ValueError:
+    return True
+  except OSError:
+    pass                               # no telling
+  return False
+
+
+def _stamp_in(path, parse, retry):
+  """The stamp in one file; ``None`` if there is no such file."""
+  try:
+    return _stamp_of(_read_json(path, parse=parse, retry=retry))
+  except FileNotFoundError:
+    return None
+
+
+def _messages_head(conv_dir):
+  """What ``messages.json`` says before its list of messages, for a listing:
+  the stamp and the copy of the metadata. An empty dict if there is
+  no such file or it cannot be read just now."""
+  try:
+    return _read_json(conv_dir / "messages.json", parse=_parse_messages_head,
+                      retry=False)
+  except (OSError, ValueError):
+    return {}
+
+
+#: How ``json`` writes the key of the list. Inside a string its quotes would be
+#: escaped, so no title or summary can contain this text.
+_MESSAGES_KEY = '"messages":'
+
+
+def _parse_messages_head(fh):
+  """Parse a ``messages.json`` up to its list of messages.
+
+  A listing compares the two files of every conversation, and the messages
+  can be many megabytes. ``save_snapshot`` puts the stamp and the copy in
+  front of them. A document in another order is parsed whole."""
+  text = ""
+  end = -1
+  while end < 0:
+    chunk = fh.read(8192)
+    if not chunk:
+      break
+    searched = max(0, len(text) - len(_MESSAGES_KEY))
+    text += chunk
+    end = text.find(_MESSAGES_KEY, searched)
+  head = text[:max(end, 0)].rstrip()
+  if head.endswith(","):
+    try:
+      return json.loads(head[:-1] + "}")
+    except ValueError:
+      pass
+  return json.loads(text + fh.read())
 
 
 # ---- read-only subagent views ----------------------------------------------
@@ -812,29 +2079,29 @@ def _safe_segment(value, kind):
   return s
 
 
-def _read_json(path):
-  """Read and parse a JSON file.
+def _read_json(path, parse=json.load, retry=True):
+  """Read and parse a JSON file, with ``parse(handle)``.
 
-  On Windows the ``open`` is retried through a transient ``PermissionError``
-  (ERROR_ACCESS_DENIED): a concurrent writer's ``os.replace`` -- the atomic-write
-  final step -- briefly holds the target, so a reader that opens in that window
-  fails, the mirror image of the ``_atomic_replace`` write-side sharing violation
-  (another phenix.agent process saving, or the worker's autosave racing a
-  ``load`` / sidebar scan). A short bounded backoff (up to
-  ``_REPLACE_RETRY_SECONDS``) wins the gap; a genuinely unreadable path (a real
-  EACCES / read-only tree) still surfaces once the deadline passes, so ``load``'s
-  corrupt-file contract is unchanged. POSIX ``os.replace`` swaps atomically with
-  no such window, so POSIX reads once (a POSIX EACCES is a real permission
-  error)."""
-  if os.name != "nt":
+  On Windows, unless ``retry`` is false, the ``open`` is retried through a
+  transient ``PermissionError`` (ERROR_ACCESS_DENIED): a concurrent writer's
+  ``os.replace`` -- the atomic-write final step -- briefly holds the target, so a
+  reader that opens in that window fails, the mirror image of the
+  ``_atomic_replace`` write-side sharing violation (another phenix.agent process
+  saving, or the worker's autosave racing a ``load`` / sidebar scan). A short
+  bounded backoff (up to ``_REPLACE_RETRY_SECONDS``) wins the gap; a genuinely
+  unreadable path (a real EACCES / read-only tree) still surfaces once the
+  deadline passes, so ``load``'s corrupt-file contract is unchanged. POSIX
+  ``os.replace`` swaps atomically with no such window, so POSIX reads once (a
+  POSIX EACCES is a real permission error)."""
+  if os.name != "nt" or not retry:
     with open(path, encoding="utf-8") as fh:
-      return json.load(fh)
+      return parse(fh)
   delay = 0.001
   deadline = time.monotonic() + _REPLACE_RETRY_SECONDS
   while True:
     try:
       with open(path, encoding="utf-8") as fh:
-        return json.load(fh)
+        return parse(fh)
     except PermissionError:
       if time.monotonic() >= deadline:
         raise
@@ -848,13 +2115,32 @@ _HOSTNAME = socket.gethostname() or "localhost"
 # and never handed to os.kill (which would raise OverflowError) / ctypes.
 _MAX_PID = 2 ** 31
 
-# acquire_conversation_lock outcomes -- three-way so callers can distinguish
+# acquire_lease outcomes -- three-way so callers can distinguish
 # "held by another" from "couldn't write the marker" (disk full / storage error,
 # or a stale lock that couldn't be cleared). A read-only dir maps to
 # LOCK_ACQUIRED (nothing to coordinate), NOT LOCK_UNAVAILABLE.
 LOCK_ACQUIRED = "acquired"
 LOCK_HELD = "held"
 LOCK_UNAVAILABLE = "unavailable"
+
+# What _take_marker says to _restore_marker of a live lease that may not have a
+# marker, because it is behind. No caller outside is told this.
+_LOCK_WITHHELD = "withheld"
+
+# The log's words for a marker that could not be written (_log_marker_fault).
+_NOT_PUBLISHED = "could not publish open marker for %s (%s)"
+
+# What became of one save. WRITTEN: both files were replaced. SUPERSEDED:
+# nothing was written, and nothing is lost, because a snapshot at least as new
+# is on disk. REFUSED: nothing was written, for want of the right to write --
+# the writer holds no live lease on the conversation, another live process
+# holds its marker, one has saved it since it was loaded here, or the marker or
+# the files cannot be read to tell -- or because its number is below the floor
+# (its turn has closed, or its lease was revoked) or below that of a newer save
+# that failed, and nothing newer is on disk. A refusal comes as a SaveRefused.
+SAVE_WRITTEN = "written"
+SAVE_SUPERSEDED = "superseded"
+SAVE_REFUSED = "refused"
 
 # _marker_state classifications -- the single source of truth for
 # acquire / is-locked / release, so the policy can't drift across copies.
@@ -864,8 +2150,9 @@ _MARKER_LIVE = "live"
 _MARKER_STALE = "stale"
 _MARKER_UNREADABLE = "unreadable"         # present but a transient read fault
 # States meaning "don't touch this conversation" -- a live holder, or a marker
-# we couldn't read (inconclusive -> possibly held). Centralised so the three
-# dispatch sites (acquire's guard + main classify, is-locked) can't drift.
+# we couldn't read (inconclusive -> possibly held). Centralized so the places
+# that decide on it (_take_marker twice, the check of a save at its replace,
+# is_conversation_locked_by_other) can't drift.
 _HELD_STATES = frozenset((_MARKER_LIVE, _MARKER_UNREADABLE))
 
 
@@ -895,7 +2182,7 @@ def _unlink_quietly(path):
 def _unique_tmp(p, infix=""):
   """A unique sibling temp path for ``p`` that ENDS in ``.tmp`` so the stale-temp
   sweeper (``rglob('*.tmp')``) reaps crash-orphans. ``infix`` tags the kind
-  (e.g. ``"steal."``). Centralised so the .tmp-suffix invariant can't be broken
+  (e.g. ``"steal."``). Centralized so the .tmp-suffix invariant can't be broken
   by editing one copy."""
   return p.with_name(".open.%s%d.%s.tmp"
                      % (infix, os.getpid(), uuid.uuid4().hex))
@@ -1095,31 +2382,45 @@ def _restrict(path, mode):
     pass
 
 
-def _atomic_write(path, mode, write_fn):
-  # Write to a UNIQUE sibling .tmp via write_fn(handle), then atomically rename
-  # it into place. The pid+uuid tag means two concurrent writers -- two threads
-  # (a worker-thread mid-turn autosave racing the GUI's turn-end save) or even
-  # two phenix.agent processes on the same project dir -- never share a tmp, so
-  # each replace stays atomic and it is last-writer-wins. The replace goes through
-  # _atomic_replace so a Windows reader holding the target open only delays the
-  # write briefly instead of failing it. If the write (or replace) fails partway,
-  # remove the temp file so a mid-write failure cannot leave an orphaned .tmp
-  # behind.
+def _write_tmp(path, mode, write_fn):
+  """Write a UNIQUE sibling ``.tmp`` of ``path`` via ``write_fn(handle)`` and
+  return it, for the caller to replace ``path`` with. The pid+uuid tag means
+  two concurrent writers -- two threads, or two phenix.agent processes on the
+  same project dir -- never share a temporary file. One that could not be
+  written in full is removed."""
   tmp = path.with_suffix(
     path.suffix + ".%d.%s.tmp" % (os.getpid(), uuid.uuid4().hex))
-  replaced = False
+  written = False
   try:
     with open(tmp, mode) as fh:
       write_fn(fh)
     _restrict(tmp, 0o600)          # the rename carries the tightened mode in
+    written = True
+  finally:
+    if not written:
+      _unlink_quietly(tmp)
+  return tmp
+
+
+def _write_tmp_json(path, obj):
+  return _write_tmp(
+    path, "w", lambda fh: json.dump(obj, fh, indent=2, default=_json_default))
+
+
+def _atomic_write(path, mode, write_fn):
+  # Write a temporary sibling, then atomically rename it into place. The
+  # replace goes through _atomic_replace so a Windows reader holding the target
+  # open only delays the write briefly instead of failing it. If the write (or
+  # replace) fails partway, remove the temp file so a mid-write failure cannot
+  # leave an orphaned .tmp behind.
+  tmp = _write_tmp(path, mode, write_fn)
+  replaced = False
+  try:
     _atomic_replace(tmp, path)
     replaced = True
   finally:
     if not replaced:
-      try:
-        os.remove(tmp)
-      except OSError:
-        pass
+      _unlink_quietly(tmp)
 
 
 def _atomic_write_json(path, obj):

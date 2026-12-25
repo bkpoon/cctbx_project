@@ -17,7 +17,7 @@ from libtbx.utils import format_cpu_times, null_out
 try:
   from qttbx.qt import QtWidgets
 except ImportError:
-  print("PySide2/PySide6 not available; skipping")
+  print("Skipped: *: PySide2/PySide6 not available")
   print("OK")
   sys.exit(0)
 
@@ -536,7 +536,7 @@ def exercise_approval_cards_coalesce_only_within_a_batch():
 def exercise_same_batch_after_decision_starts_a_fresh_card():
   """Multi-tool turns dispatch serially: the session emits approval
   request 2 only AFTER request 1 has been decided and its card hidden
-  (it blocks on the approval queue between tools). A second same-batch
+  (it waits for each tool's approval in turn). A second same-batch
   request must therefore get its own fresh card -- appending it to the
   already-decided, hidden card strands the request and hangs the turn
   (the multi-tool approval deadlock)."""
@@ -732,6 +732,29 @@ def exercise_list_populate_and_select():
   w.selected.connect(lambda cid: selected.append(cid))
   w.select_index(1)
   assert selected == ["id1"], selected
+
+
+def exercise_list_tooltip_shows_stored_names_as_text():
+  """A row's tooltip names the profile and the model, as the index file of
+  the project gives them. A tooltip takes markup for rich text and loads
+  its pictures itself, so a name of ``<img src='/a/local/file'>`` opened
+  that file on a hover. The names are shown as the text they are."""
+  from qttbx.qt import QtGui
+  from qttbx.widgets.chat.conversation_list import ConversationList
+  _qapp()
+  w = ConversationList()
+  ts = now()
+  w.set_conversations([
+    _meta(0),
+    ConversationMeta(id="id1", title="Conv 1",
+                     profile_name="<img src='/no/such/picture.png'>",
+                     model="<b>m</b>", created_at=ts, updated_at=ts)])
+  assert w._list.item(0).toolTip() == "t - m", w._list.item(0).toolTip()
+  tip = w._list.item(1).toolTip()
+  shown = QtGui.QTextDocument()
+  shown.setHtml(tip)
+  assert shown.toPlainText() == (
+    "<img src='/no/such/picture.png'> - <b>m</b>"), (tip, shown.toPlainText())
 
 
 def exercise_list_set_active_marks_one_row_with_checkmark():
@@ -1712,6 +1735,7 @@ def exercise():
   exercise_scroll_up_disengages_follow_synchronously_during_growth()
   exercise_range_change_while_following_snaps_to_new_max()
   exercise_list_populate_and_select()
+  exercise_list_tooltip_shows_stored_names_as_text()
   exercise_list_set_active_marks_one_row_with_checkmark()
   exercise_list_rebuild_preserves_active_checkmark()
   exercise_list_checkmark_is_small_and_gutter_fixed()

@@ -1,7 +1,7 @@
 """Run a child conversation and return its output to the parent.
 
 The child is a full :class:`AgentSession` at ``parent.depth + 1`` with its own
-agent, tool registry, policy, conversation and event sink. Four properties are
+agent, tool registry, policy, conversation and event sink. Five properties are
 load-bearing and each has a reason that is not obvious from the code:
 
 - **Its own agent.** ``TokenUsage.context_tokens`` is a monotonic peak kept per
@@ -9,16 +9,24 @@ load-bearing and each has a reason that is not obvious from the code:
   reading and fire a false handoff nudge.
 - **Its own event sink.** A child ``TurnDone`` delivered to the parent's handler
   unlocks the parent's UI mid-turn, after which the user's next message is
-  silently dropped by the busy guard. The sink is not a no-op, though: it is
-  the ONLY place the child's terminal disposition is observable (see
-  :class:`_TerminalOutcome`).
+  silently dropped by the busy guard. The sink forwards nothing
+  (:class:`_TerminalOutcome`); how the child's turn ended is read from what
+  its session states on ``Turn.outcome``.
 - **Its own persistence call.** ``AgentSession`` disables autosave and
   checkpointing at ``depth > 0``, so a child transcript never reaches disk
   unless this module stores it.
 - **Its own self-answering approvals.** Nothing downstream of a private sink
   can ever answer a ``ToolApprovalRequest``, so a child tool resolving to
-  ``ask`` would park the parent's worker forever. This module owns the sink, so
-  it owns the answer -- see :class:`_HeadlessApprovals`.
+  ``ask`` would park the parent's worker until a Stop. This module owns the
+  sink, so it owns the answer -- see :class:`_HeadlessApprovals`.
+- **Its own turn.** A child runs on a ``Turn`` whose parent is the turn that
+  made the call. The parent's Stop reaches it there, its record goes to that
+  turn's conversation whatever the session has moved on to, and a child whose
+  parent is over -- a *stale* child -- delivers nothing. Whoever makes the
+  turn makes it before the build, so that all of this holds from the moment
+  the call is accepted. What was built for the child is released once, on a
+  thread of that turn which :func:`run_child` starts as it ends: the caller
+  does not wait for a server to stop.
 
 And one property the whole module exists for: **a child that was cut off must
 never be mistakable for a child that ran fine and found nothing.** Cut off
@@ -41,11 +49,11 @@ had a half nothing was reading:
 
 - **The terminal event can be ABSENT.** Every backend surfaces a provider
   failure as ``yield AgentError(...)`` followed by a return -- no ``TurnDone``
-  -- so ``AgentSession`` leaves ``stop_reason`` empty, the sink latches nothing
+  -- so ``AgentSession`` leaves ``stop_reason`` empty, there is no ``finish``
   and a table of known-bad finishes has nothing to look up. Measured: a review
   killed by a rate limit came back byte-identical to one that reviewed
-  everything and found nothing. ``_TerminalOutcome`` therefore records whether
-  a terminal event arrived AT ALL, not merely what it said.
+  everything and found nothing. The child's session therefore states whether
+  a terminal event arrived AT ALL (``Turn.outcome``), not merely what it said.
 - **Whose permission layer denied.** The API backends route every approval
   through ``_HeadlessApprovals`` here; ``claude_agent`` resolves permissions
   inside its own SDK callback, where nothing this module owns is consulted. So
@@ -115,10 +123,16 @@ from qttbx.widgets.chat.agent.approval import ApprovalCoordinator
 from qttbx.widgets.chat.agent.base import ToolSpec, close_client
 from qttbx.widgets.chat.agent.conversation import (
   Conversation, ContentBlock, Message, SubagentRecord, TokenUsage, now)
+from qttbx.widgets.chat.agent.errors import TurnCancelled
 from qttbx.widgets.chat.agent.events import (
-  CANCELLED, CAP, CLEAN, ERROR, TOOL_USE, TRUNCATED, AgentError, TurnDone)
-from qttbx.widgets.chat.agent.session import AgentSession
+  CANCELLED, CAP, CLEAN, ERROR, TOOL_USE, TRUNCATED)
+from qttbx.widgets.chat.agent.session import (
+  AgentSession, is_image_stand_in)
 from qttbx.widgets.chat.agent.tools import ToolApprovalResponse
+from qttbx.widgets.chat.agent.turn import (
+  CLOSED, KIND_ABANDONED, KIND_CANCELLED, KIND_CRASHED, KIND_FINISHED,
+  KIND_NO_TERMINAL_EVENT, KIND_PROVIDER_ERROR, KIND_TURN_CAP, SETTLED, Turn,
+  TurnOutcome, slot_for)
 
 
 RUN_SUBAGENT_SCHEMA = {
@@ -170,12 +184,12 @@ class _HeadlessApprovals(ApprovalCoordinator):
   """Approval coordinator for a session nobody can answer: denies immediately.
 
   A child has no user and no UI -- its ``on_event`` goes to a private sink that
-  only records -- so a ``ToolApprovalRequest`` surfaced from it reaches nothing
-  that could ever call :meth:`ApprovalCoordinator.submit`. The base coordinator
-  would hand the worker a future resolvable only by that impossible ``submit``,
-  and ``AgentSession._await_approval`` parks on it with NO timeout: the shared
-  ``CancelToken`` is not polled while parked, so not even the parent's Stop
-  breaks the wedge. Every ``ask`` in a child would therefore be a deadlock.
+  forwards nothing -- so a ``ToolApprovalRequest`` surfaced from it reaches
+  nothing that could ever call :meth:`ApprovalCoordinator.submit`. The base
+  coordinator would hand the worker a future resolvable only by that
+  impossible ``submit``, and ``AgentSession._await_approval`` parks on it with
+  NO timeout: every ``ask`` in a child would hold the parent until the user
+  gave up on the turn.
 
   This coordinator answers each request itself, with ``deny``:
 
@@ -248,21 +262,23 @@ class _HeadlessApprovals(ApprovalCoordinator):
     except Exception:
       pass
 
-  def open(self, req, emit):
+  def open(self, req, emit, tool_name=None):
     """Deny ``req`` at once, returning an already-resolved future.
 
     ``emit`` is still called so the base contract (register-then-surface) is
     preserved for any sink a caller does supply, and the denial is logged AND
     recorded so a child that came back empty-handed is diagnosable from the
-    record, not just from the log. Nothing is registered: there is no pending
-    state, hence nothing for ``cancel_turn`` to abandon.
+    record, not just from the log. Nothing is registered on the turn, so there
+    is nothing for its cancel to wake.
 
     Parameters
     ----------
     req : ToolApprovalRequest
         The request the child's session wants answered.
     emit : callable
-        The child session's ``on_event`` (a recording sink by construction).
+        The child turn's ``emit``, whose sink forwards nothing.
+    tool_name : str, optional
+        Accepted as the base class does; there is no answer to use it for.
 
     Returns
     -------
@@ -278,76 +294,24 @@ class _HeadlessApprovals(ApprovalCoordinator):
 
 
 class _TerminalOutcome:
-  """The child's private event sink: forwards nothing, remembers the end.
+  """The child's private event sink: it forwards nothing.
 
-  Two jobs in one object, because the child needs exactly one sink and both
-  jobs need it to be this module's:
+  Nothing a child emits may reach the PARENT's handler. A child ``TurnDone``
+  delivered there unlocks the parent's UI mid-turn, after which the busy
+  guard silently drops the user's next message.
 
-  - Nothing may reach the PARENT's handler. A child ``TurnDone`` delivered
-    there unlocks the parent's UI mid-turn, after which the busy guard silently
-    drops the user's next message.
-  - Something must still SEE the child's terminal disposition. ``AgentSession``
-    records only ``stop_reason`` onto the message (``_accumulate``), and the
-    canonical ``finish`` -- the one field that distinguishes a cap, a backend
-    error, a truncation and a provider block from a clean end -- exists ONLY on
-    the event. A literal no-op sink discarded it, which is what made a
-    ``claude_agent`` child capped inside its SDK subprocess byte-identical to
-    one that finished and found nothing.
-
-  ``TurnDone`` is per-round and ``AgentSession`` loops while ``finish`` stays
-  ``TOOL_USE``, so the LAST one seen is the turn's real disposition -- the same
-  latch-and-overwrite rule the headless runner uses.
-
-  A terminal event can also be ABSENT, which is a third state and not a
-  degenerate ``finish``. Every backend reports a provider failure by yielding
-  an ``AgentError`` and returning -- anthropic's ``APIError`` /
-  ``TransportError`` arms, openai's, gemini's ``_map_error``, claude_agent's
-  input-extraction guard -- so no ``TurnDone`` is ever emitted, ``_accumulate``
-  leaves ``stop_reason`` empty and ``AgentSession`` exits its loop. ``finish``
-  alone cannot tell that from a backend that reported a ``TurnDone`` carrying
-  no canonical finish, and the two mean opposite things, so both are recorded.
-
-  Attributes
-  ----------
-  finish : str
-      Canonical finish of the last round, ``""`` when none was reported.
-  saw_turn_done : bool
-      Whether the turn ENDED on a terminal event -- not whether one ever
-      arrived. A latch that only ever set was wrong for the multi-round API
-      backends, whose every completed round reports a
-      ``TurnDone(stop_reason='tool_use')`` before the next one begins: a
-      provider failure on round two therefore found the latch already set, took
-      the ``_outcome_for_finish`` path instead of the no-terminal one, and read
-      round one's ``TOOL_USE`` as a TURN CAP. The parent was told to raise a cap
-      the child never reached, for a rate limit or an outage the message never
-      mentioned. So an ``AgentError`` -- which every backend yields immediately
-      before returning without a ``TurnDone`` -- clears it again.
-  error : str
-      Message of the last ``AgentError``, ``""`` when none was reported. The
-      only account of WHY a turn with no terminal event ended.
+  It no longer remembers how the child's turn ended. That used to be worked
+  out here from the shape of the event stream -- the last ``TurnDone`` seen,
+  an ``AgentError`` clearing a latch -- and the inference was wrong whenever a
+  tool round's boundary was the last thing seen before a silent response or a
+  provider error, which then read as a turn cap. The child's session states
+  the end on ``Turn.outcome`` (finished with its canonical ``finish``,
+  cancelled, capped, a provider error with its message, no terminal event, a
+  crash), and ``run_child`` reads it there.
   """
 
-  def __init__(self):
-    self.finish = ""
-    self.saw_turn_done = False
-    self.error = ""
-
   def __call__(self, event):
-    if isinstance(event, TurnDone):
-      self.finish = event.finish or ""
-      # stop_reason is deliberately NOT latched here. AgentSession already
-      # records it onto the message (_accumulate), which is the argument this
-      # class's docstring uses to justify capturing `finish` -- the field that
-      # exists ONLY on the event. A second copy nothing read was the leftover.
-      self.saw_turn_done = True
-    elif isinstance(event, AgentError):
-      self.error = getattr(event, "message", "") or ""
-      # The turn did not end on a terminal event, whatever an earlier ROUND
-      # reported. Every backend yields this and returns, so nothing follows it
-      # in the same turn -- and if a later round does report a TurnDone, the
-      # branch above sets the latch again and this error is simply the last one
-      # the turn survived.
-      self.saw_turn_done = False
+    pass
 
 
 # The cap the child runs under when nobody named one: neither the child's own
@@ -376,6 +340,8 @@ _TRUNCATED_MARKER = (
 _ERROR_MARKER = "[Subagent ended on a backend error]"
 _NO_TEXT_MARKER = "[Subagent produced no text]"
 _PROVIDER_ERROR_MARKER = "[Subagent ended on a backend error: %s]"
+_LATE_ERROR_MARKER = (
+  "[A recoverable error arrived after the subagent's answer: %s]")
 _NO_TERMINAL_MARKER = (
   "[Subagent's turn ended with no terminal event; it did not finish]")
 _NO_MEASUREMENT_MARKER = (
@@ -467,7 +433,7 @@ def _cap_marker(conversation):
     read as the session's own cap signal: a child whose closing answer opens by
     quoting the marker -- a review agent asked to review this very module
     writes it verbatim -- is reported to the parent as cut off when it finished
-    fine, and its whole answer is then relabelled a truncated one;
+    fine, and its whole answer is then relabeled a truncated one;
   - the text is the marker WHOLE (:data:`_CAP_MARKER_RE`), not merely prefixed
     by it, so a user-role message that opens with the phrase and continues into
     other prose -- a task quoting it, a tool result echoing it -- is not read as
@@ -479,7 +445,7 @@ def _cap_marker(conversation):
 
   This covers the API backends only. ``claude_agent``'s loop is capped inside
   its SDK subprocess, which reports through ``TurnDone(finish=CAP)`` and writes
-  no marker at all; that half is read from the event sink.
+  no marker at all; that half is read from ``Turn.outcome``.
 
   Parameters
   ----------
@@ -527,7 +493,9 @@ def _final_text(conversation):
 
   Only assistant messages are considered, in reverse, and the FIRST one with
   text wins -- never a concatenation of several, which would graft an earlier
-  round's superseded reasoning onto the final answer.
+  round's superseded reasoning onto the final answer. The text that stands in
+  for an image that could not be stored does not count: it is the session's
+  word and not the child's, and it would hide the findings of the round before.
 
   And the walk is BOUNDED at :data:`_FINAL_TEXT_WALK_BACK`. Unbounded it
   reaches back through however many silent tool rounds the child ran -- a model
@@ -562,7 +530,7 @@ def _final_text(conversation):
     if message.role != "assistant":
       continue
     parts = [b.data.get("text", "") for b in message.content
-             if b.type == "text"]
+             if b.type == "text" and not is_image_stand_in(b)]
     candidate = "\n".join(p for p in parts if p)
     if candidate.strip():
       text = candidate
@@ -947,10 +915,8 @@ def _peak_usage(conversation):
 def _release_child(bundle, log):
   """Release everything ``build_child`` opened for one child.
 
-  A child that FAILS releases through ``build_child``'s own guard, which covers
-  only a failed build; a child that SUCCEEDS held its resources forever. Per
-  spawn that is one provider client or ``claude`` CLI subprocess (plus the SDK
-  subprocess's own MCP servers and a daemon asyncio loop thread) and one
+  Per spawn that is one provider client or ``claude`` CLI subprocess (plus the
+  SDK subprocess's own MCP servers and a daemon asyncio loop thread) and one
   ``phenix.mcp_server`` subprocess per session-side server. The declared
   consumer is a review agent invoked repeatedly in a long-lived session, so
   "the process will exit eventually" is not a bound -- and
@@ -958,8 +924,9 @@ def _release_child(bundle, log):
 
   Deterministic, not best-effort-on-teardown: this is the same pair the
   parent's own ``closeEvent`` performs, done as soon as the child can no longer
-  use them. Both halves swallow their errors -- a release that raised would
-  convert a completed child into a failed tool call, losing its text.
+  use them. It can take half a minute for each server, so it runs on a thread
+  of the child's turn (:func:`start_release`). Both halves swallow their
+  errors, so that one server that will not stop does not strand the next.
 
   Parameters
   ----------
@@ -975,7 +942,98 @@ def _release_child(bundle, log):
     try:
       conn.stop()
     except Exception as exc:
-      print("chat: subagent MCP server stop failed: %s" % exc, file=log)
+      _report("subagent MCP server stop failed: %s" % exc, log)
+
+
+def _report(message, log):
+  """One line on the session's log, best-effort: a release can outlive the
+  log, or the log be on the disk that is full, and what was being done must go
+  on without it."""
+  try:
+    print("chat: " + message, file=log)
+  except Exception:
+    pass
+
+
+def start_release(turn, bundle, log):
+  """Release *bundle* on a daemon thread that belongs to *turn*, once.
+
+  For whoever holds what was opened for a child when the child can no longer
+  use it: :func:`run_child`, and a ``build_child`` that fails, whose bundle
+  nobody gets. The caller does not wait: closing the agent and stopping the
+  servers can block for as long as they take to answer. ``turn.drained`` says
+  when it is done. With no thread to be had -- none can be started, or there
+  is no turn for it to belong to -- the bundle is released here instead.
+
+  Parameters
+  ----------
+  turn : Turn or None
+      The child's.
+  bundle : libtbx.group_args
+      Its ``agent`` is closed and its ``connections`` are stopped; either may
+      be absent or ``None``. Nothing else of it is read.
+  log : file-like
+      Session log for a server that does not stop, or a thread that does not
+      start.
+  """
+  def release():
+    _release_child(bundle, log)
+
+  if turn is not None:
+    try:
+      turn.start_thread(release, name="subagent-release")
+      return
+    except Exception as exc:             # the thread never ran
+      _report("no thread to release a subagent on: %s" % exc, log)
+  release()
+
+
+def child_turn(session, cancel, parent_turn):
+  """Make the turn of a child that *session* launches.
+
+  For whoever accepts a ``run_subagent`` call, before the build: the handler
+  of :func:`register_run_subagent`, and ``claude_agent``'s tool body, which
+  must give a child the same turn. Whoever makes it closes and settles it on
+  every path, unless it has handed it to :func:`run_child`, which then does.
+
+  Parameters
+  ----------
+  session : AgentSession
+      The launching session, read only when there is no parent turn.
+  cancel : CancelToken
+      What the child shares when there is no parent turn to stop it through.
+  parent_turn : Turn or None
+      The turn that made the tool call.
+
+  Returns
+  -------
+  Turn
+      Its ``conv_id`` is the parent's conversation, where the child's record
+      is kept.
+  """
+  if parent_turn is not None:
+    return Turn(parent_turn.conv_id, parent=parent_turn)
+  return Turn(session.conv.meta.id, cancel=cancel)
+
+
+def close_failed(turn, exc):
+  """Close a child's turn that *exc* ended before its session could: as
+  cancelled when its cancel is set, else as crashed. The caller settles it.
+
+  Parameters
+  ----------
+  turn : Turn
+      The child's. One that is closed already, by its parent say, keeps its
+      outcome.
+  exc : BaseException
+      What kept the child from being built or run. Its text, or else the name
+      of its type, is the error of a crashed turn.
+  """
+  if turn.cancel.is_set():
+    turn.close(TurnOutcome(kind=KIND_CANCELLED))
+  else:
+    turn.close(TurnOutcome(kind=KIND_CRASHED,
+                           error=str(exc) or type(exc).__name__))
 
 
 def _declared_child_max_turns(bundle):
@@ -1115,14 +1173,26 @@ def _effective_max_turns(bundle, max_turns):
 
 
 def run_child(parent_session, task, bundle, cancel, tool_use_id,
-              max_turns=None, subject_paths=None):
+              max_turns=None, subject_paths=None, parent_turn=None, turn=None):
   """Run one child conversation to completion and persist its record.
+
+  Takes over *bundle* and the child's turn. On every path out, once each: the
+  turn is closed and settled, the child agent's slot is freed, and the release
+  of the bundle is started on a thread of the turn (:func:`start_release`),
+  for which nobody waits here.
+
+  A child is *stale* once the turn that launched it is closed: nothing is left
+  that could take what it delivers. A child that is stale before it runs is not
+  run. One that turns stale while it runs stores no record and is not
+  annotated; the check is made just before each, since neither can be done
+  under a turn's lock. A parent that is only cancelling has not ended, and the
+  partial record of its cancelled child is kept.
 
   Parameters
   ----------
   parent_session : AgentSession
-      The spawning session; supplies depth, storage, the parent id and the
-      usage rollup.
+      The spawning session; supplies depth, storage and log, and the parent
+      conversation of a child that has no parent turn.
   task : str
       The child's entire instructions.
   bundle : libtbx.group_args
@@ -1146,7 +1216,8 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
       denial sink when it has a ``set_denial_sink`` hook, which is how a
       backend that decides permissions itself feeds the same record.
   cancel : CancelToken
-      Shared with the parent's Stop; the child polls it between events.
+      What the child polls when neither *turn* nor *parent_turn* is given.
+      Ignored otherwise: a child with a parent turn has a token of its own.
   tool_use_id : str
       The parent tool call this child answers; recorded for the GUI.
   max_turns : int, optional
@@ -1159,6 +1230,19 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
       applies. A ``claude_agent`` child is capped elsewhere: its agentic
       loop runs in the SDK subprocess, reached only through
       ``extra_sdk_options['max_turns']``.
+  subject_paths : list of str, optional
+      The files the child is sent to examine, hashed before it runs, unless
+      it is stale by then. The hashing is not interrupted by a cancel, so the
+      record never holds a partial digest.
+  parent_turn : Turn, optional
+      The turn that made the tool call. Read only when *turn* is ``None``.
+  turn : Turn, optional
+      The child's turn, made by the caller when it accepted the call, before
+      the build. The parent is the one it names. For a caller that gives none,
+      a turn is made here, under *parent_turn* or else with no parent. With a
+      parent turn, the record and the child's images go to that turn's
+      conversation; without one, to the conversation *parent_session* has when
+      this is called, and the child is never stale.
 
   Returns
   -------
@@ -1170,6 +1254,9 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
 
   Raises
   ------
+  qttbx.widgets.chat.agent.errors.TurnCancelled
+      When the child is stale, whatever else went wrong with it; an error it
+      ended on is named on the log.
   libtbx.utils.Sorry
       When the effective turn cap is out of range (:func:`_validate_max_turns`).
   Exception
@@ -1178,62 +1265,74 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
       be reported as one, but the transcript of the work it did before crashing
       is exactly what the parent needs and nothing else saves it.
   """
-  started_at = now()
-  # Hashed BEFORE the child runs, so the digest describes the
-  # file the child was pointed at rather than whatever it looks
-  # like once the child (or anything else) has finished.
-  subject_digests = digest_subject_paths(subject_paths)
-  child_conv = Conversation.new(profile_name=bundle.profile_name,
-                                model=bundle.model,
-                                backend=bundle.backend)
-  outcome = _TerminalOutcome()
-  approvals = _HeadlessApprovals(log=parent_session.log)
-  # A backend that resolves permissions in its OWN layer (claude_agent, inside
-  # the SDK callback) never reaches the coordinator above, so its denials were
-  # invisible to the record and the denied-every-tool backstop fired for nobody
-  # on the DEFAULT backend. Duck-typed: this module must not import, or know
-  # about, any particular backend, and an agent without the hook is unaffected.
-  sink_setter = getattr(bundle.agent, "set_denial_sink", None)
-  if callable(sink_setter):
-    sink_setter(approvals.record_denial)
-  child = AgentSession(
-    agent=bundle.agent, conversation=child_conv,
-    storage=parent_session.storage, tools=bundle.tools,
-    policy=bundle.policy, profile=bundle.profile,
-    depth=parent_session.depth + 1,
-    on_event=outcome,                       # never the parent's sink
-    approvals=approvals,
-    log=parent_session.log,
-    # The mode is session-wide (run_subagent children receive the verbose
-    # addendum), so child transcripts carry the parent's provenance stamp.
-    # getattr, like its siblings: an optional provenance field, read ABOVE
-    # run_child's try/finally -- a hard read on a duck-typed parent stand-in
-    # would skip _release_child and orphan the child's MCP connections.
-    verbose=getattr(parent_session, "verbose", None),
-    # The child conversation is NEVER saved -- its transcript lives inside the
-    # SubagentRecord, under the parent. An image filed under child_conv's id
-    # therefore lands in a conversations/<child_id>/attachments/ directory for
-    # a conversation that does not exist, and the record's image blocks, which
-    # the GUI resolves against the conversation the record is stored under,
-    # point at nothing. Filing under the parent's id puts the bytes where the
-    # record is.
-    attachment_conv_id=parent_session.conv.meta.id)
-  # The session mints its own sub_id at depth>0, so the record carries THAT id
-  # rather than a second one: two ids for one child would leave the stored
-  # record and the session that produced it with no name in common.
-  sub_id = child.sub_id
-  user_message = Message(
-    role="user", content=[ContentBlock(type="text", data={"text": task})],
-    timestamp=started_at)
-  from qttbx.widgets.chat.agent.errors import TurnCancelled
-  last_message = None
-  cancelled = False
-  crash = None
+  log = getattr(parent_session, "log", None)
   try:
-    # Inside the try, so a refused cap still releases what build_child opened.
+    if turn is None:
+      # No parent is looked up on the session: it may be on a later turn than
+      # the one that made the call.
+      turn = child_turn(parent_session, cancel, parent_turn)
+    # Read once, for everything of the child's that is kept: the session can
+    # move on to another conversation while the child runs.
+    parent_conv_id = (turn.parent.conv_id if turn.parent is not None
+                      else parent_session.conv.meta.id)
+    started_at = now()
+    if turn.state in (CLOSED, SETTLED):
+      raise TurnCancelled()                # stale already: nothing is read
+    # Hashed BEFORE the child runs, so the digest describes the
+    # file the child was pointed at rather than whatever it looks
+    # like once the child (or anything else) has finished.
+    subject_digests = digest_subject_paths(subject_paths)
+    child_conv = Conversation.new(profile_name=bundle.profile_name,
+                                  model=bundle.model,
+                                  backend=bundle.backend)
+    outcome = _TerminalOutcome()
+    approvals = _HeadlessApprovals(log=parent_session.log)
+    # A backend that resolves permissions in its OWN layer (claude_agent,
+    # inside the SDK callback) never reaches the coordinator above, so its
+    # denials were invisible to the record and the denied-every-tool backstop
+    # fired for nobody on the DEFAULT backend. Duck-typed: this module must not
+    # import, or know about, any particular backend, and an agent without the
+    # hook is unaffected.
+    sink_setter = getattr(bundle.agent, "set_denial_sink", None)
+    if callable(sink_setter):
+      sink_setter(approvals.record_denial)
+    child = AgentSession(
+      agent=bundle.agent, conversation=child_conv,
+      storage=parent_session.storage, tools=bundle.tools,
+      policy=bundle.policy, profile=bundle.profile,
+      depth=parent_session.depth + 1,
+      on_event=outcome,                       # never the parent's sink
+      approvals=approvals,
+      log=parent_session.log,
+      # The mode is session-wide (run_subagent children receive the verbose
+      # addendum), so child transcripts carry the parent's provenance stamp.
+      # getattr: an optional field, which a stand-in for the parent may lack.
+      verbose=getattr(parent_session, "verbose", None),
+      # The child conversation is NEVER saved -- its transcript lives inside
+      # the SubagentRecord, under the parent. An image filed under child_conv's
+      # id therefore lands in a conversations/<child_id>/attachments/ directory
+      # for a conversation that does not exist, and the record's image blocks,
+      # which the GUI resolves against the conversation the record is stored
+      # under, point at nothing. Filing under the parent's id puts the bytes
+      # where the record is.
+      attachment_conv_id=parent_conv_id)
+    # The session mints its own sub_id at depth>0, so the record carries THAT
+    # id rather than a second one: two ids for one child would leave the stored
+    # record and the session that produced it with no name in common.
+    sub_id = child.sub_id
+    user_message = Message(
+      role="user", content=[ContentBlock(type="text", data={"text": task})],
+      timestamp=started_at)
+    last_message = None
+    cancelled = False
+    crash = None
     max_turns = _effective_max_turns(bundle, max_turns)
+    if turn.state in (CLOSED, SETTLED):
+      raise TurnCancelled()                # stale by the time it was hashed
+    child.bind_turn(turn)
     try:
-      last_message = child.run_turn(user_message, cancel, max_turns=max_turns)
+      last_message = child.run_turn(user_message, max_turns=max_turns,
+                                    turn=turn)
     except TurnCancelled:
       # A cancelled child is a partial result, not an error: the parent asked
       # for it and needs whatever was produced, plus the record for the GUI.
@@ -1256,7 +1355,9 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
       # `Exception`, never `BaseException`: a KeyboardInterrupt or a
       # SystemExit must unwind immediately, not stop to write a record.
       crash = exc
-    # The other cancel shape: the shared token trips mid-run and the session
+      # For a session that raised before it began: its agent was still busy.
+      close_failed(turn, exc)
+    # The other cancel shape: the child's token trips mid-run and the session
     # short-circuits, stamping the returned message 'cancelled' instead of
     # raising.
     if getattr(last_message, "stop_reason", None) == "cancelled":
@@ -1276,38 +1377,49 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
     # string is the only thing about the child it ever sees. Without the prose
     # half a child cut off mid-review is byte-identical to one that reviewed
     # everything and found nothing.
-    incomplete_reason, marker = _outcome_for_finish(outcome.finish)
+    # How the child's turn ended is read from what its session STATED
+    # (Turn.outcome), not inferred from the shape of its event stream: a
+    # boundary left over from a tool round used to make a silent next
+    # response, and a provider error, look like a turn cap.
+    stated = turn.outcome
+    kind = stated.kind
+    if kind in (KIND_CANCELLED, KIND_ABANDONED):
+      # Abandoned by its parent, the child is stale and its record is dropped
+      # below. Abandoned in any other way, it was cut off.
+      cancelled = True
+    incomplete_reason, marker = "", ""
+    if kind == KIND_FINISHED:
+      incomplete_reason, marker = _outcome_for_finish(stated.finish)
     if cancelled:
-      # Wins over the sink: a session-synthesized cancel is reported through
-      # run_turn's return, and a TurnCancelled unwind may leave the sink
-      # holding an earlier round's tool_use finish.
+      # Wins over a finish: a backend that ends a stopped turn on a terminal
+      # event of its own has it stated as finished, and then the returned
+      # message is what says that the child was cancelled.
       incomplete_reason, marker = "cancelled", _CANCEL_MARKER
     elif crash is not None:
-      # Ahead of every other non-clean reading below, for the same reason
-      # cancelled is: the unwind left the sink holding whatever the LAST
-      # completed round said, which for a child that crashed after real work is
-      # a perfectly clean-looking finish. What actually ended the child is the
-      # exception, and that is what the record must say.
+      # Ahead of every other non-clean reading below: what ended the child is
+      # the exception, whatever its transcript and its turn's outcome say, and
+      # that is what the record must say.
       incomplete_reason = "crashed"
       marker = _CRASH_MARKER % ("%s: %s" % (type(crash).__name__, crash))
-    elif _cap_marker(child_conv):
+    elif kind == KIND_TURN_CAP or _cap_marker(child_conv):
       # AgentSession's own cap. The transcript marker is already in final_text
       # (see _final_text), so no second one is added.
       incomplete_reason, marker = "turn_cap", ""
-    elif not outcome.saw_turn_done:
-      # No terminal event AT ALL. Every backend reports a provider failure by
-      # yielding an AgentError and returning, so there is no finish to look up
-      # and _outcome_for_finish's fail-closed table never sees it -- the turn
-      # simply stopped, and an untouched incomplete_reason reads as "it ran to
-      # its own end". The two shapes are told apart because they diagnose
-      # differently: an error has a provider message the parent can act on, a
-      # silent stop has nothing to say beyond its own name.
-      if outcome.error:
-        incomplete_reason = "error"
-        marker = _PROVIDER_ERROR_MARKER % outcome.error
-      else:
-        incomplete_reason = "no_terminal_event"
-        marker = _NO_TERMINAL_MARKER
+    elif kind == KIND_PROVIDER_ERROR:
+      # A response ended on an error with no terminal event. Every backend
+      # reports a provider failure by yielding an AgentError and returning.
+      # An error has a provider message the parent can act on.
+      incomplete_reason = "error"
+      marker = _PROVIDER_ERROR_MARKER % stated.error
+    elif kind == KIND_NO_TERMINAL_EVENT:
+      # A response was entered and ended with neither a terminal event nor
+      # an error: a silent stop has nothing to say beyond its own name.
+      incomplete_reason = "no_terminal_event"
+      marker = _NO_TERMINAL_MARKER
+    elif kind == KIND_FINISHED and not incomplete_reason and stated.late_error:
+      # A clean answer, then a recoverable error. The answer stands; the
+      # error is noted for the parent, not made the reason.
+      marker = _LATE_ERROR_MARKER % stated.late_error
     # The zero-measurement reading is computed for EVERY non-cancelled,
     # non-crashed child, whatever ended it -- it is a fact about what the child
     # got back, not an alternative to the terminal cause. Ordered as one more
@@ -1368,7 +1480,7 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
     usage = _peak_usage(child_conv)
     record = SubagentRecord(
       sub_id=sub_id,
-      parent_conversation_id=parent_session.conv.meta.id,
+      parent_conversation_id=parent_conv_id,
       parent_tool_use_id=tool_use_id,
       task=task,
       profile_name=bundle.profile_name,
@@ -1384,18 +1496,21 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
     # else. It used to be filed a second time on the parent session, which
     # nothing read: two sinks for one number, the redundant one kept alive
     # only by the tests that pinned it.
+
+    if turn.orphaned:
+      # Stale. What the child's own turn says cannot decide this: one that
+      # finished as its parent closed keeps its own outcome.
+      raise crash if crash is not None else TurnCancelled()
     if parent_session.storage is not None:
       try:
-        parent_session.storage.store_subagent(
-          parent_session.conv.meta.id, record)
+        parent_session.storage.store_subagent(parent_conv_id, record)
       except Exception as exc:
         # Every sibling save in this subsystem is best-effort for the same
         # reason: a full disk or a read-only project must not convert a
         # completed child into a bare tool error that also throws away its
         # text. The record still returns; only the GUI's later handle on it is
         # lost, and that is the smaller loss.
-        print("chat: subagent record not saved: %s" % exc,
-              file=parent_session.log)
+        _report("subagent record not saved: %s" % exc, parent_session.log)
     if crash is not None:
       # Everything above has run: the record is built, the usage is rolled up
       # and the transcript is on disk. NOW the crash resumes its unwind, so the
@@ -1403,6 +1518,8 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
       # crashed child must never come back as a returned record -- that would
       # make it read as a child that finished with nothing to say.
       raise crash
+    if turn.orphaned:
+      raise TurnCancelled()                # the parent closed during the store
     # Offer the bundle a last word on what the PARENT reads. Duck-typed for the
     # same reason as the denial sink above: this module must not know what any
     # particular caller wants appended. Phenix uses it to hand a review round
@@ -1419,13 +1536,27 @@ def run_child(parent_session, task, bundle, cancel, tool_use_id,
       try:
         extra = annotate(record)
       except Exception as exc:
-        print("chat: subagent result annotator failed: %s" % exc,
-              file=parent_session.log)
+        _report("subagent result annotator failed: %s" % exc,
+                parent_session.log)
       if extra:
         record.final_text = ("%s\n\n%s" % (record.final_text, extra)).strip()
     return record
+  except BaseException as exc:
+    if turn is not None:
+      close_failed(turn, exc)
+      if turn.orphaned and isinstance(exc, Exception) \
+         and not isinstance(exc, TurnCancelled):
+        _report("a subagent whose parent turn is over ended on %s: %s"
+                % (type(exc).__name__, exc), log)
+        raise TurnCancelled() from exc
+    raise
   finally:
-    _release_child(bundle, parent_session.log)
+    try:
+      if turn is not None:
+        turn.settle()
+        slot_for(bundle.agent).free(turn)
+    finally:
+      start_release(turn, bundle, log)
 
 
 #: Longest derived title kept intact; longer ones are elided. The sidebar
@@ -1621,8 +1752,10 @@ def register_run_subagent(registry, build_child):
   registry : ToolRegistry
       Registry the builtin is added to.
   build_child : callable
-      ``build_child(profile_name, model, backend) -> ChildBundle``. Injected so
-      this module never imports the backend-specific factory.
+      ``build_child(profile_name, model, backend, turn=turn) -> ChildBundle``.
+      Injected so this module never imports the backend-specific factory.
+      ``turn`` is the child's turn, made before the build so that a build that
+      reads its token can be cancelled.
   """
   def _handler(name, input, cancel, session, tool_use_id):
     args = input or {}
@@ -1633,18 +1766,28 @@ def register_run_subagent(registry, build_child):
     if session.depth >= max_depth:
       raise Sorry("subagent depth %d reached the limit of %d; a child may "
                   "not spawn its own child" % (session.depth, max_depth))
+    # Whatever can refuse the call comes before the build: from there on there
+    # is something to release.
     task = normalize_subagent_task(args.get("task"))
-    bundle = build_child(args.get("profile"), args.get("model"),
-                         args.get("backend"))
+    subject_paths = normalize_subject_paths(args.get("subject_paths"))
     # The PARENT profile's subagents.default_max_turns is exactly what its name
     # says -- a DEFAULT for the children this profile spawns. A child profile
     # that declares its OWN max_turns overrides it inside run_child, the one
     # layer that sees both numbers.
+    max_turns = getattr(profile, "subagents_default_max_turns", None)
+    parent_turn = getattr(session, "turn", None)
+    turn = child_turn(session, cancel, parent_turn)
+    try:
+      bundle = build_child(args.get("profile"), args.get("model"),
+                           args.get("backend"), turn=turn)
+    except BaseException as exc:
+      # A failed build releases what it opened; its turn is ended here.
+      close_failed(turn, exc)
+      turn.settle()
+      raise
     record = run_child(session, task, bundle, cancel, tool_use_id,
-                       max_turns=getattr(
-                         profile, "subagents_default_max_turns", None),
-                       subject_paths=normalize_subject_paths(
-                         args.get("subject_paths")))
+                       max_turns=max_turns, subject_paths=subject_paths,
+                       parent_turn=parent_turn, turn=turn)
     return record.final_text
 
   spec = ToolSpec(name="run_subagent", description=RUN_SUBAGENT_DESCRIPTION,

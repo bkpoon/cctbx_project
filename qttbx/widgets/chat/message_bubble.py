@@ -640,7 +640,10 @@ class MessageBubble(QtWidgets.QFrame):
     """Mirror a streamed delta into ``message.content``: extend the last block
     when it is already ``block_type``, else append a new one -- the rule the
     session applies to what it persists, so the live bubble holds the blocks
-    a reload draws from. ``append_thinking_delta`` reads the last block to
+    a reload draws from. There is one exception: text that follows the line
+    for an image that could not be stored extends that line here, and the
+    session starts a block of its own for it. Both are drawn alike.
+    ``append_thinking_delta`` reads the last block to
     decide whether a delta extends the bottom cell, and mirrors even a
     signature-only delta it does not show. Shared by ``append_text_delta``
     ('text') and ``append_thinking_delta`` ('thinking')."""

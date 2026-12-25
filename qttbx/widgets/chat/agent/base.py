@@ -4,6 +4,46 @@ Provider-agnostic. The concrete backends all live in ``phenix.gui.chat``
 (``AnthropicAgent``, ``ClaudeAgent``, ``OpenAIAgent``, ``PortkeyAgent``,
 ``GeminiAgent``); each is selected by
 ``phenix.gui.chat.agent_factory.build_agent``.
+
+The event contract
+------------------
+What ``stream_turn`` yields, how ``AgentSession`` delivers it, and what a
+consumer (the GUI runner, the headless runner, a child's collector) may rely
+on. One function, ``events.classify_turn_done``, says what a ``TurnDone`` is:
+a *boundary* ends a tool round, anything else is a *terminal*; the canonical
+``finish`` decides whenever it is set, and the raw ``stop_reason`` only for an
+older event that leaves it unset. An *error* is an ``AgentError``.
+
+1. Events before the first terminal or error of a response are delivered as
+   they arrive, boundaries included.
+2. From the first terminal or error of a response on, the session holds
+   every event and delivers them in arrival order once the response's message
+   and its tool answers are in the transcript. Nothing is reordered, dropped
+   or merged, and held events are delivered also when the stream raises.
+3. The session synthesizes a terminal only at its two cancel short-circuits,
+   and nowhere else.
+4. A tool round is dispatched only after a boundary, and only while the turn
+   is running. A terminal is never followed by a dispatch or another request.
+5. The session states how the turn ended, on ``Turn.outcome``; consumers do
+   not infer it from the stream. ``kind`` is one of ``finished`` (a terminal
+   arrived; ``finish`` carries it), ``cancelled`` (a session cancel
+   short-circuit), ``turn_cap`` (the session stopped at its cap before
+   dispatch), ``provider_error`` (a response ended on an error with no
+   terminal; ``error`` keeps the message), ``no_terminal_event`` (a response
+   ended with neither), ``crashed`` (an exception escaped the session; a tool
+   that raises is not a crash, it is answered as an error result) and
+   ``abandoned`` (the driver gave up on a worker that had not returned, or
+   the turn is a child's and its parent closed first).
+   ``driver_cancel`` holds the driver's reason when it asked for a cancel,
+   ``late_error`` an error that followed a clean terminal, ``rounds`` the
+   number of model responses used.
+6. The runner's ``idle`` follows every event of the turn.
+7. What follows a turn runs at most once and has one owner, which reads the
+   outcome: the GUI's ``_end_turn`` on ``idle``, the headless ``run()`` after
+   its drain, ``run_child`` after ``run_turn`` returns. The turn's final
+   commit is made by the worker before that.
+8. An error round answers open tool calls with the error text; only a cancel
+   answers "Cancelled by user."
 """
 
 from abc import ABC, abstractmethod

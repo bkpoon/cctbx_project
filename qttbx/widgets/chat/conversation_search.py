@@ -14,6 +14,7 @@ happen on each interaction (query edit, scope toggle, navigation), not
 per delta.
 """
 
+import bisect
 import re
 
 from qttbx.qt import QtCore, QtGui, QtWidgets
@@ -27,6 +28,46 @@ _MATCH_FG = "#000000"
 # Scan cap: painting thousands of extra selections (a one-letter query
 # against 50K of tool output) stalls the UI. The label shows "n/500+".
 MAX_MATCHES = 500
+
+
+_ASTRAL = re.compile("[\U00010000-\U0010ffff]")
+
+
+def _astral_positions(text):
+  """The index of each character of ``text`` that lies outside the BMP.
+
+  Such a character is one code point and two UTF-16 units, so an offset in
+  units is ahead of the index by the number of them before it.
+
+  Parameters
+  ----------
+  text : str
+
+  Returns
+  -------
+  list of int
+      Ascending; empty when there is none, which is the usual case and costs
+      one encode of the text and no scan.
+  """
+  if len(text.encode("utf-16-le", "surrogatepass")) == 2 * len(text):
+    return []
+  return [m.start() for m in _ASTRAL.finditer(text)]
+
+
+def _utf16(index, astral):
+  """``index``, counted in code points, as an offset in UTF-16 units.
+
+  Parameters
+  ----------
+  index : int
+  astral : list of int
+      From ``_astral_positions`` for the same text.
+
+  Returns
+  -------
+  int
+  """
+  return index + bisect.bisect_left(astral, index)
 
 
 class ConversationSearch(QtCore.QObject):
@@ -128,8 +169,15 @@ class ConversationSearch(QtCore.QObject):
           text = w.toPlainText()
         except RuntimeError:            # C++ widget already deleted
           continue
+        # A match is stored as a QTextCursor position and length, which
+        # count UTF-16 units; the regex counts code points. Converted here,
+        # once per cell, so the highlight and the scroll agree.
+        astral = _astral_positions(text)
         for m in pattern.finditer(text):
-          self._matches.append((w, m.start(), m.end() - m.start()))
+          start, end = m.start(), m.end()
+          if astral:
+            start, end = _utf16(start, astral), _utf16(end, astral)
+          self._matches.append((w, start, end - start))
           if len(self._matches) >= MAX_MATCHES:
             self._capped = True
             break

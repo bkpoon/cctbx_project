@@ -12,7 +12,7 @@ from libtbx.utils import format_cpu_times
 try:
   from qttbx.qt import QtCore, QtGui, QtWidgets
 except ImportError:
-  print("PySide2/PySide6 not available; skipping")
+  print("Skipped: *: PySide2/PySide6 not available")
   print("OK")
   sys.exit(0)
 
@@ -401,6 +401,56 @@ def exercise_highlights_applied_and_cleared():
   assert first_widget.extraSelections() == []
   assert second_widget.extraSelections() == []
   assert v._autofollow_held is False
+
+
+def exercise_highlight_lands_on_the_match_after_an_astral_character():
+  """A Python string counts code points and a QTextCursor counts UTF-16
+  units, so every character outside the BMP ahead of a match (an emoji)
+  shifted its highlight one place to the left."""
+  from qttbx.widgets.chat.conversation_view import ConversationView
+  from qttbx.widgets.chat.conversation_search import ConversationSearch
+  app = _app()
+  grin, wave = "\U0001F600", "\U0001F44B"
+  for text, query, want in (
+      (grin + " find", "find", "find"),                 # one ahead
+      (grin + wave + " find it", "find", "find"),        # two ahead
+      ("a" + grin + "b tail", "a" + grin + "b", "a" + grin + "b"),  # inside
+      ("\U00020000\U0010FFFD find", "find", "find"),    # planes 2 and 16
+      ("plain find", "find", "find")):                   # none: unchanged
+    v = ConversationView()
+    v.resize(500, 300)
+    v.show()
+    v.add_message(_text_message(text))
+    _pump(app)
+    cs = ConversationSearch(v)
+    cs.open()
+    cs.bar._edit.setText(query)
+    assert len(cs._matches) == 1, (text, cs._matches)
+    widget = cs._matches[0][0]
+    sels = widget.extraSelections()
+    assert len(sels) == 1, (text, len(sels))
+    assert sels[0].cursor.selectedText() == want, (
+      text, sels[0].cursor.selectedText())
+    cs.close()
+    v.close()
+
+
+def exercise_utf16_offset_of_every_position():
+  """The conversion itself, at every position of a string with characters
+  outside the BMP at its start, in a run, and at its end."""
+  from qttbx.widgets.chat.conversation_search import (
+    _astral_positions, _utf16)
+  grin, wave = "\U0001F600", "\U0001F44B"
+  han, last = "\U00020000", "\U0010FFFD"          # planes 2 and 16
+  for text in (grin + "ab" + grin + wave + "c\u00e5d" + wave, "plain \u03b1",
+               han + "x" + last + "y" + han, ""):
+    astral = _astral_positions(text)
+    assert astral == [i for i, ch in enumerate(text) if ch > "\uffff"], astral
+    for i in range(len(text) + 1):
+      want = len(text[:i].encode("utf-16-le")) // 2
+      assert _utf16(i, astral) == want, (text, i, _utf16(i, astral), want)
+  # A lone surrogate is one unit and one code point, and is not an error.
+  assert _astral_positions("a\ud83dz") == []
 
 
 def exercise_match_cap():
@@ -845,6 +895,8 @@ def exercise():
   exercise_controller_open_close_toggle()
   exercise_scan_default_scope_and_counts()
   exercise_highlights_applied_and_cleared()
+  exercise_highlight_lands_on_the_match_after_an_astral_character()
+  exercise_utf16_offset_of_every_position()
   exercise_match_cap()
   exercise_navigation_steps_and_wraps()
   exercise_navigation_relocates_after_offset_shift()

@@ -2,6 +2,8 @@
 subagents, schema version) plus the project-directory / chat-root
 path resolvers it depends on."""
 
+import errno
+import io
 import json
 import os
 import shutil
@@ -11,12 +13,15 @@ import time
 from pathlib import Path
 
 from libtbx.utils import format_cpu_times, null_out, Sorry
+from qttbx.regression.chat_test_support import (
+  hold_conversation, save_and_release)
 from qttbx.widgets.chat.agent.conversation import (
   Conversation, ContentBlock, Message, TokenUsage, now)
 from qttbx.widgets.chat.agent.paths import (
   chat_root_for, resolve_project_dir)
 from qttbx.widgets.chat.agent.storage import (
-  ConversationStorage, LOCK_ACQUIRED, LOCK_HELD, LOCK_UNAVAILABLE)
+  ConversationStorage, LOCK_ACQUIRED, LOCK_HELD, LOCK_UNAVAILABLE,
+  SAVE_REFUSED, SAVE_SUPERSEDED, SAVE_WRITTEN)
 
 
 def _new_storage():
@@ -48,7 +53,7 @@ def exercise_save_then_load_roundtrip():
                         content=[ContentBlock(type="text",
                                               data={"text": "hi"})],
                         timestamp=now()))
-    storage.save(conv)
+    save_and_release(storage, conv)
     # Now .phenix_agent/ should exist
     assert (Path(tmp) / ".phenix_agent" / "conversations" / conv.meta.id /
             "messages.json").exists()
@@ -88,7 +93,7 @@ def exercise_meta_backend_and_per_turn_stamp_roundtrip():
                         timestamp=now(), stop_reason="end_turn",
                         model="claude-opus-4-8", backend="anthropic",
                         verbose=False))
-    storage.save(conv)
+    save_and_release(storage, conv)
     loaded = storage.load(conv.meta.id)
     assert loaded.meta.backend == "anthropic"
     last = loaded.messages[-1]
@@ -131,7 +136,7 @@ def exercise_atomic_write_interruption_leaves_prior_intact():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m", title="v1")
-    storage.save(conv)
+    save_and_release(storage, conv)
     msgs_path = (Path(tmp) / ".phenix_agent" / "conversations" /
                  conv.meta.id / "messages.json")
     # Leave a corrupt .tmp file behind.
@@ -148,7 +153,7 @@ def exercise_attachment_dedup_by_sha256():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     data = b"PNG bytes here"
     a1 = storage.store_attachment(conv.meta.id, data, mime="image/png")
     a2 = storage.store_attachment(conv.meta.id, data, mime="image/png")
@@ -169,8 +174,8 @@ def exercise_index_listing():
   try:
     c1 = Conversation.new(profile_name="p", model="m", title="First")
     c2 = Conversation.new(profile_name="p", model="m", title="Second")
-    storage.save(c1)
-    storage.save(c2)
+    save_and_release(storage, c1)
+    save_and_release(storage, c2)
     listing = storage.list_conversations()
     assert len(listing) == 2
     titles = {m.title for m in listing}
@@ -184,7 +189,7 @@ def exercise_index_rebuild_when_missing():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m", title="Recovered")
-    storage.save(conv)
+    save_and_release(storage, conv)
     index_path = Path(tmp) / ".phenix_agent" / "index.json"
     assert index_path.exists()
     index_path.unlink()
@@ -206,8 +211,8 @@ def exercise_delete_removes_conversation():
   try:
     c1 = Conversation.new(profile_name="p", model="m", title="First")
     c2 = Conversation.new(profile_name="p", model="m", title="Second")
-    storage.save(c1)
-    storage.save(c2)
+    save_and_release(storage, c1)
+    save_and_release(storage, c2)
     assert len(storage.list_conversations()) == 2
     c1_dir = storage.conv_dir(c1.meta.id)
     assert c1_dir.exists()
@@ -230,7 +235,7 @@ def exercise_delete_unknown_raises_sorry():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m", title="x")
-    storage.save(conv)
+    save_and_release(storage, conv)
     try:
       storage.delete("no-such-conversation")
     except Sorry:
@@ -248,7 +253,7 @@ def exercise_subagent_store_and_load():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     rec = SubagentRecord(
       sub_id="sa_test",
       parent_conversation_id=conv.meta.id,
@@ -292,7 +297,7 @@ def exercise_schema_version_check_rejects_future_version():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m", title="x")
-    storage.save(conv)
+    save_and_release(storage, conv)
     # Corrupt the messages.json's schema_version
     msgs_path = (Path(tmp) / ".phenix_agent" / "conversations" /
                  conv.meta.id / "messages.json")
@@ -318,7 +323,7 @@ def exercise_schema_version_default_accepts_current():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m", title="ok")
-    storage.save(conv)
+    save_and_release(storage, conv)
     # No corruption; load should succeed.
     loaded = storage.load(conv.meta.id)
     assert loaded.meta.title == "ok"
@@ -329,13 +334,20 @@ def exercise_schema_version_default_accepts_current():
 def exercise_load_corrupt_meta_json_raises_sorry():
   """A conversation whose meta.json is corrupt (invalid JSON) must surface
   as a Sorry, not a raw json.JSONDecodeError -- load()'s documented
-  Sorry-only contract."""
+  Sorry-only contract. The messages here are as written before they carried
+  a copy of the metadata; with the copy the conversation loads from it
+  (tst_chat_storage_order)."""
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m", title="x")
-    storage.save(conv)
-    meta_path = (Path(tmp) / ".phenix_agent" / "conversations" /
-                 conv.meta.id / "meta.json")
+    save_and_release(storage, conv)
+    conv_dir = (Path(tmp) / ".phenix_agent" / "conversations" / conv.meta.id)
+    meta_path = conv_dir / "meta.json"
+    with open(conv_dir / "messages.json") as fh:
+      messages_doc = json.load(fh)
+    del messages_doc["meta"]
+    with open(conv_dir / "messages.json", "w") as fh:
+      json.dump(messages_doc, fh)
     meta_path.write_text("{ this is not valid json")
     try:
       storage.load(conv.meta.id)
@@ -354,7 +366,7 @@ def exercise_load_missing_created_at_raises_sorry():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m", title="x")
-    storage.save(conv)
+    save_and_release(storage, conv)
     meta_path = (Path(tmp) / ".phenix_agent" / "conversations" /
                  conv.meta.id / "meta.json")
     with open(meta_path) as fh:
@@ -381,7 +393,7 @@ def exercise_load_content_block_not_dict_raises_sorry():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m", title="x")
-    storage.save(conv)
+    save_and_release(storage, conv)
     msgs_path = (Path(tmp) / ".phenix_agent" / "conversations" /
                  conv.meta.id / "messages.json")
     with open(msgs_path, "w") as fh:
@@ -406,7 +418,7 @@ def exercise_load_usage_wrong_type_raises_sorry():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m", title="x")
-    storage.save(conv)
+    save_and_release(storage, conv)
     msgs_path = (Path(tmp) / ".phenix_agent" / "conversations" /
                  conv.meta.id / "messages.json")
     with open(msgs_path, "w") as fh:
@@ -437,7 +449,7 @@ def exercise_save_failure_cleans_up_tmp():
                                               data={"text": object()})],
                         timestamp=now()))
     try:
-      storage.save(conv)
+      save_and_release(storage, conv)
     except TypeError:
       pass
     else:
@@ -489,7 +501,7 @@ def exercise_store_attachment_cleans_up_tmp_on_replace_failure():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     att_dir = (Path(tmp) / ".phenix_agent" / "conversations" /
                conv.meta.id / "attachments")
     orig_replace = os.replace
@@ -522,6 +534,7 @@ def exercise_atomic_replace_fails_fast_on_posix():
   Revert-proof: an unconditional retry loop calls os.replace many times over ~2s
   before re-raising, so both the call-count and the elapsed assertion fail."""
   if os.name != "posix":
+    print("Skipped: exercise_atomic_replace_fails_fast_on_posix: POSIX only")
     return                                   # the retry is a Windows-only concession
   from qttbx.widgets.chat.agent.storage import _atomic_replace
   calls = []
@@ -569,7 +582,7 @@ def exercise_all_token_usage_fields_round_trip():
                         content=[ContentBlock(type="text",
                                               data={"text": "hi"})],
                         timestamp=now(), stop_reason="end_turn", usage=usage))
-    storage.save(conv)
+    save_and_release(storage, conv)
     loaded = storage.load(conv.meta.id)
     assert loaded.messages[-1].usage == usage, loaded.messages[-1].usage
     # Named explicitly as well as compared: equality alone would not say WHICH
@@ -607,7 +620,7 @@ def exercise_note_blocks_round_trip_with_their_tags():
       ContentBlock(type="text", data={"text": "[system note] 80%",
                                       NOTE_BLOCK_KEY: NOTE_VALUE,
                                       NOTE_STAGE_KEY: "offer"})]))
-    storage.save(conv)
+    save_and_release(storage, conv)
     loaded = storage.load(conv.meta.id)
     blocks = loaded.messages[-1].content
     texts = [b.data.get("text") for b in blocks]
@@ -636,7 +649,7 @@ def exercise_read_json_retries_windows_sharing_violation():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m", title="win")
-    storage.save(conv)
+    save_and_release(storage, conv)
     meta_path = str(storage.conv_dir(conv.meta.id) / "meta.json")
     opens = [0]
     real_open = builtins.open
@@ -673,19 +686,21 @@ def exercise_concurrent_saves_do_not_corrupt():
                         content=[ContentBlock(type="text",
                                               data={"text": "hi"})],
                         timestamp=now()))
-    storage.save(conv)
+    _storage, lease = hold_conversation(conv, storage=storage)
+    assert storage.save(conv, lease=lease) is True
     # A few other conversations so the index has real content to rewrite.
     for i in range(3):
-      storage.save(Conversation.new(profile_name="fake", model="fake",
-                                    title="c%d" % i))
+      save_and_release(storage, Conversation.new(
+        profile_name="fake", model="fake", title="c%d" % i))
 
     errors = []
+    results = []
     done = threading.Event()
 
     def _saver():
       try:
         for _ in range(300):
-          storage.save(conv)
+          results.append(storage.save_snapshot(conv, lease=lease))
       except Exception as e:
         errors.append(("save", repr(e)))
 
@@ -697,8 +712,11 @@ def exercise_concurrent_saves_do_not_corrupt():
       except Exception as e:
         errors.append(("read", repr(e)))
 
-    savers = [threading.Thread(target=_saver) for _ in range(2)]
-    readers = [threading.Thread(target=_reader) for _ in range(2)]
+    # Daemon threads, and a check that each ended: a deadlock then fails
+    # here, where it would otherwise print OK and hang at exit.
+    savers = [threading.Thread(target=_saver, daemon=True) for _ in range(2)]
+    readers = [threading.Thread(target=_reader, daemon=True)
+               for _ in range(2)]
     for t in savers + readers:
       t.start()
     for t in savers:
@@ -706,8 +724,14 @@ def exercise_concurrent_saves_do_not_corrupt():
     done.set()
     for t in readers:
       t.join(timeout=10)
+    assert not any(t.is_alive() for t in savers + readers), \
+      "a saver or a reader did not end"
 
     assert not errors, "concurrent corruption: %r" % (errors[:5],)
+    # The threads did save. One of two at the same moment may find the other's
+    # newer snapshot on disk; none may be refused.
+    assert SAVE_WRITTEN in results, set(results)
+    assert set(results) <= {SAVE_WRITTEN, SAVE_SUPERSEDED}, set(results)
     loaded = storage.load(conv.meta.id)
     assert loaded.meta.id == conv.meta.id
     assert len(loaded.messages) == 1
@@ -717,20 +741,24 @@ def exercise_concurrent_saves_do_not_corrupt():
 
 
 def exercise_save_reindex_false_skips_index():
-  """save(conv, reindex=False) writes the conversation's own files but does not
-  touch index.json, so list_conversations (which reads index.json) doesn't see
-  it until a normal reindexing save."""
+  """save(conv, reindex=False) writes the conversation's own files and does not
+  touch index.json. A listing still finds the conversation: it sees a
+  directory the cached index lacks and rebuilds the index, the same repair
+  that follows a save whose index update failed."""
   tmp, storage = _new_storage()
   try:
     c1 = Conversation.new(profile_name="fake", model="fake")
-    storage.save(c1)                              # reindex=True -> index has c1
+    save_and_release(storage, c1)                 # reindex=True -> index has c1
+    index_path = Path(tmp) / ".phenix_agent" / "index.json"
+    before = index_path.read_bytes()
     c2 = Conversation.new(profile_name="fake", model="fake")
-    storage.save(c2, reindex=False)               # c2 dir written, index not
-    ids = {m.id for m in storage.list_conversations()}
-    assert c1.meta.id in ids
-    assert c2.meta.id not in ids                   # not indexed yet
+    save_and_release(storage, c2, reindex=False)  # c2 dir written, index not
+    assert index_path.read_bytes() == before, "the index was rewritten"
     assert (storage.conv_dir(c2.meta.id) / "meta.json").exists()
-    storage.save(c2)                              # reindex=True picks it up
+    ids = {m.id for m in storage.list_conversations()}
+    assert ids == {c1.meta.id, c2.meta.id}, ids   # found, and the index repaired
+    assert c2.meta.id in index_path.read_text()
+    save_and_release(storage, c2)
     assert c2.meta.id in {m.id for m in storage.list_conversations()}
   finally:
     shutil.rmtree(tmp)
@@ -747,7 +775,7 @@ def exercise_dir_without_meta_is_not_listed():
     conv_dir.mkdir(parents=True, exist_ok=True)
     (conv_dir / "job_history.json").write_text("{}", encoding="utf-8")
     assert conv.meta.id not in {m.id for m in storage.list_conversations()}
-    storage.save(conv)
+    save_and_release(storage, conv)
     assert conv.meta.id in {m.id for m in storage.list_conversations()}
   finally:
     shutil.rmtree(tmp)
@@ -764,7 +792,7 @@ def exercise_stale_tmp_files_are_swept():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="fake", model="fake")
-    storage.save(conv)                             # creates the tree
+    save_and_release(storage, conv)                # creates the tree
     conv_dir = storage.conv_dir(conv.meta.id)
     old = time.time() - 10 * 24 * 3600             # 10 days old: past any cutoff
     stale = conv_dir / ("messages.json.%d.deadbeef.tmp" % os.getpid())
@@ -781,7 +809,8 @@ def exercise_stale_tmp_files_are_swept():
     fresh.write_text("in-flight", encoding="utf-8")  # current mtime
     # A plain save does NOT sweep now -- the walk is deferred to sweep_stale_tmp.
     storage2 = ConversationStorage(Path(tmp), log=null_out())
-    storage2.save(Conversation.new(profile_name="fake", model="fake"))
+    save_and_release(
+      storage2, Conversation.new(profile_name="fake", model="fake"))
     assert stale.exists(), "a plain save must not sweep (deferred to sweep_stale_tmp)"
     # The explicit deferred sweep reaps stale orphans tree-wide, keeps in-flight.
     storage2.sweep_stale_tmp()
@@ -816,7 +845,7 @@ def exercise_save_trims_trailing_unanswered_tool_use():
       ContentBlock(type="text", data={"text": "calling"}),
       ContentBlock(type="tool_use",
                    data={"id": "t1", "name": "echo", "input": {}})]))
-    storage.save(conv)                             # orphan tail must be trimmed
+    save_and_release(storage, conv)                # orphan tail must be trimmed
     loaded = storage.load(conv.meta.id)
     assert loaded.messages, "committed prefix must survive"
     last = loaded.messages[-1]
@@ -827,7 +856,7 @@ def exercise_save_trims_trailing_unanswered_tool_use():
     conv.append(Message(role="user", timestamp=now(), content=[
       ContentBlock(type="tool_result",
                    data={"tool_use_id": "t1", "content": [], "is_error": False})]))
-    storage.save(conv)
+    save_and_release(storage, conv)
     loaded2 = storage.load(conv.meta.id)
     assert len(loaded2.messages) == 3, len(loaded2.messages)
     assert loaded2.messages[-1].content[0].type == "tool_result"
@@ -853,7 +882,7 @@ def exercise_save_trims_trailing_empty_assistant():
                         content=[ContentBlock(type="text", data={"text": "go"})],
                         timestamp=now()))
     conv.append(Message(role="assistant", timestamp=now(), content=[]))  # placeholder
-    storage.save(conv)                             # empty tail must be trimmed
+    save_and_release(storage, conv)                # empty tail must be trimmed
     loaded = storage.load(conv.meta.id)
     assert [m.role for m in loaded.messages] == ["user"], \
       [(m.role, [b.type for b in m.content]) for m in loaded.messages]
@@ -861,7 +890,7 @@ def exercise_save_trims_trailing_empty_assistant():
     conv.messages.pop()                            # drop the placeholder
     conv.append(Message(role="assistant", timestamp=now(), content=[
       ContentBlock(type="text", data={"text": "hi"})]))
-    storage.save(conv)
+    save_and_release(storage, conv)
     loaded2 = storage.load(conv.meta.id)
     assert [m.role for m in loaded2.messages] == ["user", "assistant"], \
       [m.role for m in loaded2.messages]
@@ -905,22 +934,24 @@ def _spawn_live_process():
 
 
 def exercise_conversation_open_lock():
-  """acquire/release/is_locked_by_other model a per-conversation open marker so
-  two phenix.agent processes don't both drive (and clobber) one conversation. A
-  marker naming our own PID or a dead PID is NOT a lock; a live foreign PID is,
-  and acquire is atomic (can't steal a live lock) but steals a stale one. A
-  marker from another host is treated as locked -- its PID can't be probed."""
+  """A lease and is_conversation_locked_by_other model a per-conversation open
+  marker so two phenix.agent processes don't both drive (and clobber) one
+  conversation. A marker naming our own PID or a dead PID is NOT a lock; a live
+  foreign PID is, and acquire is atomic (can't steal a live lock) but steals a
+  stale one. A marker from another host is treated as locked -- its PID can't
+  be probed. A release removes our own marker and no other."""
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     cid = conv.meta.id
     lock = storage.conv_dir(cid) / ".open"
     assert storage.is_conversation_locked_by_other(cid) is False   # no marker
-    assert storage.acquire_conversation_lock(cid) == LOCK_ACQUIRED  # we take it
+    status, lease = storage.acquire_lease(cid)                     # we take it
+    assert status == LOCK_ACQUIRED and lease.has_marker
     assert lock.read_text().strip().startswith("%d@" % os.getpid())
     assert storage.is_conversation_locked_by_other(cid) is False   # ours != other
-    assert storage.acquire_conversation_lock(cid) == LOCK_ACQUIRED  # idempotent
+    assert storage.defend_lease(lease) == LOCK_ACQUIRED            # still ours
     # A live FOREIGN pid reads as locked and cannot be stolen. Use a real child
     # process -- PID 1 doesn't exist on Windows, where the fixed probe correctly
     # reads it as dead.
@@ -929,29 +960,34 @@ def exercise_conversation_open_lock():
       foreign = "%d\n" % proc.pid                    # live, same host, not ours
       lock.write_text(foreign, encoding="utf-8")
       assert storage.is_conversation_locked_by_other(cid) is True
-      assert storage.acquire_conversation_lock(cid) == LOCK_HELD
+      assert storage.defend_lease(lease) == LOCK_HELD
+      assert lock.read_text() == foreign             # untouched
+      # release only removes OUR marker, not a live foreign one.
+      storage.release_lease(lease)
+      assert lock.exists() and lock.read_text() == foreign
+      assert storage.acquire_lease(cid) == (LOCK_HELD, None)
       assert lock.read_text() == foreign             # untouched
       # A dead pid is stale -> not a lock, and acquire steals it.
       lock.write_text("2147483646\n", encoding="utf-8")
       assert storage.is_conversation_locked_by_other(cid) is False
-      assert storage.acquire_conversation_lock(cid) == LOCK_ACQUIRED
+      status, lease = storage.acquire_lease(cid)
+      assert status == LOCK_ACQUIRED and lease.has_marker
       assert lock.read_text().strip().startswith("%d@" % os.getpid())
-      storage.release_conversation_lock(cid)
+      storage.release_lease(lease)
       assert not lock.exists()                        # released
-      # release only removes OUR marker, not a live foreign one.
-      lock.write_text(foreign, encoding="utf-8")
-      storage.release_conversation_lock(cid)
-      assert lock.exists() and lock.read_text() == foreign
     finally:
       proc.kill()
       proc.wait()
     # A marker from ANOTHER host is treated conservatively as locked: we can't
     # probe a remote PID, so assume it is alive rather than risk a clobber, and
     # neither steal nor remove it.
+    status, lease = storage.acquire_lease(cid)
+    assert status == LOCK_ACQUIRED
     lock.write_text("1234@some-other-host\n", encoding="utf-8")
     assert storage.is_conversation_locked_by_other(cid) is True
-    assert storage.acquire_conversation_lock(cid) == LOCK_HELD
-    storage.release_conversation_lock(cid)
+    storage.release_lease(lease)
+    assert lock.read_text().strip() == "1234@some-other-host"        # untouched
+    assert storage.acquire_lease(cid) == (LOCK_HELD, None)
     assert lock.read_text().strip() == "1234@some-other-host"        # untouched
   finally:
     shutil.rmtree(tmp)
@@ -961,12 +997,12 @@ def exercise_conversation_lock_survives_corrupt_and_readonly():
   """The lock never bricks a launch: a non-UTF-8 or implausible-PID .open marker
   reads as 'not locked' instead of raising, and a read-only project dir (where
   the marker can't be written) still lets acquire succeed so launch / File > New
-  proceed -- matching the read-only-must-still-launch behaviour of the save
+  proceed -- matching the read-only-must-still-launch behavior of the save
   path."""
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     cid = conv.meta.id
     lock = storage.conv_dir(cid) / ".open"
     # Corrupt markers must not crash is_locked and (with atomic publish) are
@@ -981,7 +1017,8 @@ def exercise_conversation_lock_survives_corrupt_and_readonly():
       mode = d.stat().st_mode
       os.chmod(d, 0o500)                              # r-x: can't create in dir
       try:
-        assert storage.acquire_conversation_lock(cid) == LOCK_ACQUIRED  # launches
+        status, lease = storage.acquire_lease(cid)
+        assert status == LOCK_ACQUIRED and lease is not None   # launches
         assert not lock.exists()                       # nothing was written
       finally:
         os.chmod(d, mode)                              # restore for rmtree
@@ -1003,7 +1040,7 @@ def exercise_marker_state_classifier():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     lock = storage.conv_dir(conv.meta.id) / ".open"
     assert _marker_state(lock) == _MARKER_ABSENT
     lock.write_text("%d@%s\n" % (os.getpid(), _HOSTNAME), encoding="utf-8")
@@ -1037,7 +1074,7 @@ def exercise_publish_marker_is_atomic_and_cleans_temp():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     d = storage.conv_dir(conv.meta.id)
     lock = d / ".open"
     assert storage._publish_marker(lock) is True
@@ -1056,12 +1093,15 @@ def exercise_conversation_lock_three_way_result():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     cid = conv.meta.id
     storage._publish_marker = lambda p: OSError(_errno.ENOSPC, "no space")
-    assert storage.acquire_conversation_lock(cid) == LOCK_UNAVAILABLE
+    status, lease = storage.acquire_lease(cid)
+    assert status == LOCK_UNAVAILABLE and not lease.unwritable
+    storage.release_lease(lease)
     storage._publish_marker = lambda p: OSError(_errno.EROFS, "read-only")
-    assert storage.acquire_conversation_lock(cid) == LOCK_ACQUIRED
+    status, lease = storage.acquire_lease(cid)
+    assert status == LOCK_ACQUIRED and lease.unwritable
   finally:
     shutil.rmtree(tmp)
 
@@ -1076,7 +1116,7 @@ def exercise_unreadable_marker_is_inconclusive_and_held():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     cid = conv.meta.id
     class _EIOPath:                                   # a path whose read faults
       def read_text(self, encoding=None):
@@ -1087,14 +1127,14 @@ def exercise_unreadable_marker_is_inconclusive_and_held():
     try:
       assert storage.is_conversation_locked_by_other(cid) is True
       storage._publish_marker = lambda p: OSError(_errno.EIO, "io")
-      assert storage.acquire_conversation_lock(cid) == LOCK_HELD
+      assert storage.acquire_lease(cid) == (LOCK_HELD, None)
       # Also the MAIN classify path (marker exists -> UNREADABLE -> HELD), not
       # only the write-error guard: a real planted marker makes publish return
       # False, and the classify still sees the stubbed UNREADABLE.
       del storage._publish_marker            # restore the real method
       (storage.conv_dir(cid) / ".open").write_text(
         "1@some-other-host\n", encoding="utf-8")
-      assert storage.acquire_conversation_lock(cid) == LOCK_HELD
+      assert storage.acquire_lease(cid) == (LOCK_HELD, None)
     finally:
       _sm._marker_state = orig
   finally:
@@ -1109,12 +1149,12 @@ def exercise_publish_error_with_live_holder_reports_held():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     cid = conv.meta.id
     (storage.conv_dir(cid) / ".open").write_text(     # a live foreign holder
       "1@some-other-host\n", encoding="utf-8")
     storage._publish_marker = lambda p: OSError(_errno.ENOSPC, "no space")
-    assert storage.acquire_conversation_lock(cid) == LOCK_HELD
+    assert storage.acquire_lease(cid) == (LOCK_HELD, None)
   finally:
     shutil.rmtree(tmp)
 
@@ -1126,7 +1166,7 @@ def exercise_clear_conversation_lock_removes_any_marker():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     cid = conv.meta.id
     lock = storage.conv_dir(cid) / ".open"
     lock.write_text("1@some-other-host\n", encoding="utf-8")  # held elsewhere
@@ -1145,9 +1185,9 @@ def exercise_own_lock_intact_detects_a_cleared_marker():
   tmp, storage = _new_storage()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)
+    save_and_release(storage, conv)
     cid = conv.meta.id
-    assert storage.acquire_conversation_lock(cid) == LOCK_ACQUIRED
+    assert storage.acquire_lease(cid)[0] == LOCK_ACQUIRED
     assert storage.own_lock_intact(cid) is True                # ours
     storage.clear_conversation_lock(cid)                       # unlocked elsewhere
     assert storage.own_lock_intact(cid) is False               # marker gone
@@ -1285,7 +1325,7 @@ def exercise_delete_refuses_symlink_escape():
   outside = tempfile.mkdtemp()
   try:
     conv = Conversation.new(profile_name="p", model="m")
-    storage.save(conv)                       # realize the conversations/ tree
+    save_and_release(storage, conv)          # realize the conversations/ tree
     conv_root = storage.conv_dir(conv.meta.id).parent
     victim = os.path.join(outside, "precious.txt")
     with open(victim, "w") as fh:
@@ -1294,7 +1334,8 @@ def exercise_delete_refuses_symlink_escape():
     try:
       os.symlink(outside, link)
     except (OSError, NotImplementedError):
-      print("symlink not supported; skipping escape check")
+      print("Skipped: exercise_delete_refuses_symlink_escape: "
+            "symlinks are not supported here")
       return
     try:
       storage.delete("evil")
@@ -1315,6 +1356,7 @@ def exercise_conversation_tree_is_owner_only():
   traversal into every conversation beneath -- and message files 0600.
   POSIX-only (Windows perms don't map)."""
   if os.name != "posix":
+    print("Skipped: exercise_conversation_tree_is_owner_only: POSIX only")
     return
   import stat
   tmp, storage = _new_storage()
@@ -1323,7 +1365,7 @@ def exercise_conversation_tree_is_owner_only():
     conv.append(Message(role="user",
                         content=[ContentBlock(type="text", data={"text": "hi"})],
                         timestamp=now()))
-    storage.save(conv)
+    save_and_release(storage, conv)
     root = Path(tmp) / ".phenix_agent"
     convs = root / "conversations"
     assert stat.S_IMODE(root.stat().st_mode) == 0o700, \
@@ -1337,10 +1379,204 @@ def exercise_conversation_tree_is_owner_only():
     shutil.rmtree(tmp)
 
 
+class _BrokenLog(io.StringIO):
+  """A log that takes no line. ``tried`` has what it was given."""
+
+  def __init__(self, error):
+    super().__init__()
+    self.error = error
+    self.tried = []
+
+  def write(self, text):
+    self.tried.append(text)
+    raise self.error
+
+
+def exercise_a_log_line_that_cannot_be_written_costs_nothing():
+  """The log can be on the disk that is full, or closed by a program that is
+  about to end. What storage does, and what it tells its caller, is the same
+  as with a log that works."""
+  from qttbx.widgets.chat.agent.turn import KIND_FINISHED, Turn, TurnOutcome
+
+  def fails(*args, **kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+  def a_turn_whose_index_is_not_updated(storage, conv, lease):
+    storage._refresh_index = fails
+    turn = Turn(conv.meta.id)
+    turn.bind(conversation=conv, storage=storage, lease=lease)
+    turn.close(TurnOutcome(kind=KIND_FINISHED, finish="clean"))
+    said = turn.settle(), turn.settle_error
+    return said, len(storage.load(conv.meta.id).messages)
+
+  def a_refused_save(storage, conv, lease):
+    refused = storage.save_snapshot(conv)
+    assert refused == SAVE_REFUSED
+    return refused.reason
+
+  def a_late_release(storage, conv, lease):
+    storage.release_lease(lease)
+    _status, second = storage.acquire_lease(conv.meta.id)
+    storage.release_lease(lease)
+    return second.revoked, storage.own_lock_intact(conv.meta.id)
+
+  def a_lease_with_no_marker(storage, conv, lease):
+    storage.release_lease(lease)
+    storage._publish_marker = lambda p: OSError(errno.ENOSPC, "injected")
+    status, second = storage.acquire_lease(conv.meta.id)
+    return status, second.has_marker, storage.save(conv, lease=second)
+
+  def a_lease_with_no_directory(storage, conv, lease):
+    real_mkdir = Path.mkdir
+    Path.mkdir = fails
+    try:
+      status, second = storage.acquire_lease("another")
+    finally:
+      Path.mkdir = real_mkdir
+    return status, second.has_marker
+
+  def listed(storage):
+    return sorted(m.title for m in storage.list_conversations())
+
+  def an_index_that(state):
+    def list_it(storage, conv, lease):
+      index = storage.root / "index.json"
+      doc = json.loads(index.read_text(encoding="utf-8"))
+      if state == "is damaged":
+        index.write_text("{ not json", encoding="utf-8")
+      elif state == "is old":
+        del doc["views_generation"]
+        index.write_text(json.dumps(doc), encoding="utf-8")
+      elif state == "lacks a row":
+        doc["conversations"] = []
+        index.write_text(json.dumps(doc), encoding="utf-8")
+      else:
+        index.unlink()
+        storage._write_index = fails
+      return listed(storage)
+    return list_it
+
+  def a_listing_with_files_that_are_damaged(storage, conv, lease):
+    damaged = storage.root / "conversations" / "damaged"
+    (damaged / "subagents").mkdir(parents=True)
+    (damaged / "meta.json").write_text("{ not json", encoding="utf-8")
+    (damaged / "subagents" / "sa_1.json").write_text("{", encoding="utf-8")
+    return listed(storage)
+
+  # What happens, what storage answers, and the words of each line it logs.
+  cases = (
+    (a_turn_whose_index_is_not_updated, (("committed", ""), 1),
+     ["index.json was not updated"]),
+    (a_refused_save, "this session does not hold the conversation",
+     ["presented no lease"]),
+    (a_late_release, (False, True), ["nothing was released"]),
+    (a_lease_with_no_marker, (LOCK_UNAVAILABLE, False, True),
+     ["could not publish open marker"]),
+    (a_lease_with_no_directory, (LOCK_UNAVAILABLE, False),
+     ["open-marker dir unavailable"]),
+    (an_index_that("is damaged"), ["t"], ["index.json unreadable"]),
+    (an_index_that("is old"), ["t"], ["predates subagent views"]),
+    (an_index_that("lacks a row"), ["t"], ["lacks a conversation on disk"]),
+    (an_index_that("cannot be written"), ["t"],
+     ["index.json could not be written"]),
+    (a_listing_with_files_that_are_damaged, ["t"],
+     ["lacks a conversation on disk", "damaged/meta.json", "sa_1.json"]))
+  for broken in (None, OSError(errno.ENOSPC, "No space left on device"),
+                 ValueError("I/O operation on closed file")):
+    for case, answer, lines in cases:
+      where = (case.__name__, lines, repr(broken))
+      tmp, storage = _new_storage()
+      try:
+        conv = Conversation.new(profile_name="p", model="m", title="t")
+        conv.append(Message(role="user", timestamp=now(), content=[
+          ContentBlock(type="text", data={"text": "hi"})]))
+        _status, lease = storage.first_save(conv)
+        log = io.StringIO() if broken is None else _BrokenLog(broken)
+        storage.log = log
+        assert case(storage, conv, lease) == answer, where
+        said = (log.getvalue().splitlines() if broken is None else log.tried)
+        assert len(said) == len(lines), (where, said)
+        for words, line in zip(lines, said):
+          assert words in line.replace(os.sep, "/"), (where, line)
+      finally:
+        shutil.rmtree(tmp)
+
+
+class _HomeIs(object):
+  """Run a block with the home directory and the working directory in scratch
+  directories, and the two path settings cleared."""
+  _KEYS = ("HOME", "USERPROFILE", "PHENIX_PROJECT_DIR", "PHENIX_AGENT_HOME")
+
+  def __enter__(self):
+    import os
+    self.home, self.cwd = tempfile.mkdtemp(), tempfile.mkdtemp()
+    self._saved = dict((k, os.environ.get(k)) for k in self._KEYS)
+    self._old_cwd = os.getcwd()
+    os.environ["HOME"] = os.environ["USERPROFILE"] = self.home
+    os.environ.pop("PHENIX_PROJECT_DIR", None)
+    os.environ.pop("PHENIX_AGENT_HOME", None)
+    os.chdir(self.cwd)
+    return self
+
+  def __exit__(self, *exc):
+    import os
+    os.chdir(self._old_cwd)
+    for k, v in self._saved.items():
+      if v is None:
+        os.environ.pop(k, None)
+      else:
+        os.environ[k] = v
+    shutil.rmtree(self.home, ignore_errors=True)
+    shutil.rmtree(self.cwd, ignore_errors=True)
+
+
+def exercise_a_tilde_in_a_path_setting_is_the_home_directory():
+  """``~`` in ``--project-dir``, in an embedding GUI's project directory, in
+  ``PHENIX_PROJECT_DIR`` and in ``PHENIX_AGENT_HOME`` is the user's home
+  directory. ``Path.resolve()`` alone made it a directory named ``~`` under
+  the working directory, and a project's chat data went there."""
+  import os
+  from qttbx.widgets.chat.agent.paths import chat_root_for, resolve_project_dir
+  with _HomeIs() as at:
+    home = Path(at.home).resolve()
+    assert resolve_project_dir(cli_arg="~/p") == home / "p"
+    assert resolve_project_dir(embedded_arg="~/p") == home / "p"
+    os.environ["PHENIX_PROJECT_DIR"] = "~/p"
+    assert resolve_project_dir() == home / "p"
+    os.environ["PHENIX_AGENT_HOME"] = "~/h"
+    root = chat_root_for(home / "p")
+    assert root.resolve() == home / "h", root
+    # The expanded path itself, before anything resolves it. Not a search
+    # for "~": a scratch path may hold one, as the 8.3 short names of a
+    # Windows TEMP do (RUNNER~1).
+    assert root == Path(at.home) / "h", root
+    assert not (Path(at.cwd) / "~").exists()
+
+
+def exercise_a_tilde_name_that_is_no_user_stays_a_name():
+  """``~name`` is a home directory only when there is such a user. Otherwise
+  it is a file name like any other, as it is to a shell. ``Path.expanduser``
+  raises there, which ended ``--project-dir=~run1`` in a traceback."""
+  import os
+  from qttbx.widgets.chat.agent.paths import chat_root_for, resolve_project_dir
+  name = "~no_such_user_for_this_test"
+  with _HomeIs() as at:
+    cwd = Path(at.cwd).resolve()
+    assert resolve_project_dir(cli_arg=name) == cwd / name
+    assert resolve_project_dir(embedded_arg=name + "/p") == cwd / name / "p"
+    os.environ["PHENIX_PROJECT_DIR"] = name
+    assert resolve_project_dir() == cwd / name
+    os.environ["PHENIX_AGENT_HOME"] = name
+    assert chat_root_for(cwd) == Path(name)
+
+
 def exercise():
+  exercise_a_tilde_in_a_path_setting_is_the_home_directory()
+  exercise_a_tilde_name_that_is_no_user_stays_a_name()
   exercise_lazy_directory_creation()
   exercise_conversation_tree_is_owner_only()
   exercise_save_then_load_roundtrip()
+  exercise_a_log_line_that_cannot_be_written_costs_nothing()
   exercise_meta_backend_and_per_turn_stamp_roundtrip()
   exercise_verbose_stamp_coerces_junk_to_none()
   exercise_atomic_write_interruption_leaves_prior_intact()
