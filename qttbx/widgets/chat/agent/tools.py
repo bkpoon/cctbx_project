@@ -109,14 +109,6 @@ def record_tool_remember(response, tool_name_of, allow_remember, remember):
   remember(tool_name)
 
 
-class _Cancelled:
-  """Sentinel pushed into the approval queue when the turn is cancelled.
-
-  ``queue.Queue.get()`` with no timeout doesn't observe a ``CancelToken``
-  — we must push something to wake it.
-  """
-
-
 # ---- policy ----------------------------------------------------------------
 
 class ToolPolicy:
@@ -504,10 +496,11 @@ def register_ask_user_question(registry):
   The API-backend equivalent of ``ClaudeAgent``'s SDK ask-user tool
   (claude_agent runs its own loop and owns its own copy; this is for the
   anthropic / openai / portkey / google backends that drive
-  ``AgentSession``'s tool loop). The handler emits an
-  ``AskUserQuestionRequested`` and parks the ``AgentSession`` worker on its
-  ``question_queue`` until the user answers, then returns the user's
-  selections as the tool result the model reads on its next turn.
+  ``AgentSession``'s tool loop). The handler asks through the turn in
+  progress (``AgentSession._await_question_answer``), which delivers an
+  ``AskUserQuestionRequested`` and holds the worker until the user answers or
+  the turn is cancelled, then returns the user's selections as the tool result
+  the model reads on its next turn.
 
   Parameters
   ----------

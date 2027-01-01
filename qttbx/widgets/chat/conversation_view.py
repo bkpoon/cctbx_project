@@ -168,9 +168,9 @@ class ConversationView(QtWidgets.QScrollArea):
         self._in_progress.cancel_running_tools()
       self._in_progress.message.stop_reason = stop_reason
       self._in_progress = None
-    # An approval card the turn left undecided must not stay clickable into a
-    # later turn (approval-misroute guard); the same holds for a question card
-    # the turn left unanswered (a late Submit would misroute).
+    # A card the turn left undecided or unanswered must not go on looking
+    # live: the turn that asked no longer acts on a response, nor does a
+    # later one.
     self.finalize_pending_approvals()
     self.finalize_pending_questions()
     self._approval_by_batch.clear()                # batches don't carry over
@@ -293,7 +293,7 @@ class ConversationView(QtWidgets.QScrollArea):
     Same-batch_id requests coalesce into one card only while that card is
     still awaiting a decision -- a backend that emits a whole batch at
     once gets a single Approve-all card. The Anthropic backend instead
-    dispatches serially, blocking on the approval queue between tools, so
+    dispatches serially, waiting for each tool's approval in turn, so
     request 2 arrives only after request 1's card has been decided and
     hidden. That card is skipped here and a fresh, visible card is
     created; appending to the hidden card would strand the request and
@@ -325,12 +325,11 @@ class ConversationView(QtWidgets.QScrollArea):
   def finalize_pending_approvals(self):
     """Finalize (disable) every still-undecided approval card.
 
-    A card left undecided when its turn ends must not stay clickable: a later
-    click would route a stale response into the NEXT turn (the approval-misroute
-    bug), since the approval path matches on ``is_busy()`` alone, not the
-    request id. Called from ``ChatWindow._on_stop`` (killing stale-card
-    clickability at once, before the session's synthesized terminal
-    cancel ``TurnDone`` arrives queued) and from
+    A card left undecided when its turn ends must not go on looking live. A
+    response is matched by request id on the turn that asked, and its decision
+    is dropped once that turn was stopped or is over; no later turn gets it.
+    Called from ``ChatWindow._on_stop`` (at once, before the session's
+    synthesized terminal cancel ``TurnDone`` arrives queued) and from
     ``finalize_assistant_bubble`` (the normal / error turn-end paths).
     """
     for card in self._approval_cards:

@@ -92,10 +92,11 @@ class ToolApprovalCard(QtWidgets.QFrame):
     """Disable this card WITHOUT emitting a decision.
 
     Called when the card's turn ends while still undecided (the user stopped
-    the turn) so a later click can't emit a stale response into a subsequent
-    turn -- the approval-misroute guard. Marks the card decided (so ``_emit``
-    won't fire), disables its buttons, and hides it, mirroring the
-    post-decision state. A no-op once a real decision has been emitted.
+    the turn). The turn that asked no longer acts on a decision, and no later
+    turn gets it, so the card must not go on looking live. Marks the card
+    decided (so ``_emit`` won't fire), disables its buttons, and hides it,
+    mirroring the post-decision state. A no-op once a real decision has been
+    emitted.
     """
     if self._decided:
       return

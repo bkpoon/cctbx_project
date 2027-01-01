@@ -10,12 +10,26 @@ import asyncio
 import shutil
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 
 from libtbx.utils import Sorry
 
 from qttbx.widgets.chat.agent.base import ToolSpec
 from qttbx.widgets.chat.agent.conversation import ContentBlock
+
+# How far a tool call got that was given up with no result
+# (``McpToolResult.cancelled_as``).
+NOT_DISPATCHED = "not_dispatched"  # it never entered the client: not sent
+UNCERTAIN = "uncertain"            # it did: the server may or may not have it
+
+#: How long, after a Stop, a call that has entered the client may still take to
+#: end. Then its worker leaves it.
+CANCEL_GRACE_SECONDS = 2.0
+
+# How often a call and the worker that waits for it look whether it was
+# stopped.
+_POLL_SECONDS = 0.1
 
 
 def phenix_server_env(project_dir):
@@ -61,12 +75,34 @@ class McpToolItem:
 
 @dataclass
 class McpToolResult:
-  """Result of an MCP tool call: content items plus an error flag."""
+  """Result of an MCP tool call: content items plus an error flag.
+
+  ``cancelled_as`` is for a call that has no result because it was given up: on
+  a Stop, also when it ended on an error after that; or, with no Stop, because
+  the wait for it ran out. It says how far the call got:
+
+  - ``NOT_DISPATCHED``: it never entered the client. No request was sent, and
+    none will be.
+  - ``UNCERTAIN``: it entered the client. That comes before the request is
+    written, so the server may or may not have the call.
+
+  It is ``""`` for every other result. That includes the error of a call that
+  failed by itself, such as the client's own time-out, and then says nothing
+  about whether the server has the call. The field is for the caller, and no
+  part of what the model is told.
+  """
   content: list = field(default_factory=list)         # list[McpToolItem]
   is_error: bool = False
+  cancelled_as: str = ""
 
 
-def error_result(message):
+def _said(exc):
+  """What ``exc`` says, or the name of its type if it says nothing."""
+  text = str(exc)
+  return text if text.strip() else type(exc).__name__
+
+
+def error_result(message, cancelled_as=""):
   """Construct an ``McpToolResult`` flagged as an error.
 
   The dispatch loop surfaces it as ``tool_result`` content with
@@ -76,6 +112,9 @@ def error_result(message):
   ----------
   message : str
       Error text to wrap as the single text item of the result.
+  cancelled_as : str, optional
+      How far the call got, for one that was given up: ``NOT_DISPATCHED`` or
+      ``UNCERTAIN``.
 
   Returns
   -------
@@ -84,14 +123,70 @@ def error_result(message):
   """
   return McpToolResult(
     content=[McpToolItem(type="text", text=message)],
-    is_error=True)
+    is_error=True, cancelled_as=cancelled_as)
+
+
+class _GivenUp(Exception):
+  """A tool call ended with no result because it was given up. Says why."""
+
+
+class _ToolCall:
+  """What the two sides of one tool call share: the worker that waits for it,
+  and the operation that runs on the connection's event loop.
+
+  Whether the call enters the client and whether the worker gives it up are
+  decided under one lock. So a call given up before it entered never enters,
+  and the worker knows which of the two it was.
+
+  Parameters
+  ----------
+  cancel : CancelToken
+      That of the turn. Once it is set the call does not enter the client.
+  """
+
+  def __init__(self, cancel):
+    self.cancel = cancel
+    self._lock = threading.Lock()
+    self._entered = False
+    self._given_up = False
+
+  @property
+  def is_over(self):
+    """Whether nobody wants the call any more: the turn was stopped, or the
+    worker gave the call up."""
+    return self._given_up or self.cancel.is_set()
+
+  def enter(self):
+    """Record that the operation is entering the client.
+
+    Raises
+    ------
+    _GivenUp
+        If the call is over. The client must not be entered then.
+    """
+    with self._lock:
+      if self.is_over:
+        raise _GivenUp("Cancelled")
+      self._entered = True
+
+  def give_up(self):
+    """Keep the call from entering the client, if it has not yet.
+
+    Returns
+    -------
+    str
+        How far it got: ``NOT_DISPATCHED``, which is final, or ``UNCERTAIN``.
+    """
+    with self._lock:
+      self._given_up = True
+      return UNCERTAIN if self._entered else NOT_DISPATCHED
 
 
 _BLOCKING_TIMEOUT_MARGIN = 30.0
 # Ceiling on a wait_s-derived timeout. The running-jobs skill never drives
 # wait_s above ~900; capping keeps an absurd/adversarial value from producing
-# a non-finite or astronomical timeout that overflows
-# concurrent.futures.Future.result and orphans the in-flight poll task.
+# an astronomical timeout, with which a call to a server that does not answer
+# would hold its worker until the user stops the turn.
 _MAX_BLOCKING_WAIT_S = 3600.0
 
 
@@ -130,20 +225,38 @@ def _effective_timeout(input, base_timeout):
   import math
   if not math.isfinite(wait_s) or wait_s <= 0:
     return base_timeout
-  # Cap before adding the margin so 'inf' / an astronomical wait_s can't
-  # overflow the downstream future.result(timeout=...) (see _MAX_BLOCKING_WAIT_S).
+  # Capped before the margin is added (see _MAX_BLOCKING_WAIT_S).
   return max(base_timeout,
              min(wait_s, _MAX_BLOCKING_WAIT_S) + _BLOCKING_TIMEOUT_MARGIN)
 
 
 def _derive_risk(raw):
+  """The risk class of an MCP tool, from the hints it was annotated with.
+
+  The hints arrive as an ``mcp`` model or as a plain dict. The model's fields
+  are snake_case under camelCase aliases, so it is dumped by alias: a plain
+  ``model_dump()`` yields ``read_only_hint``, and reading only
+  ``readOnlyHint`` then classes every tool as ``write``. Both spellings are
+  read, so a dict in either one, or a model of a version that names its
+  fields differently, is classed the same.
+
+  Parameters
+  ----------
+  raw : object
+      The tool as listed by the server; its ``annotations`` may be absent.
+
+  Returns
+  -------
+  str
+      ``"destructive"``, ``"read"`` or ``"write"`` (the default).
+  """
   ann = getattr(raw, "annotations", None) or {}
-  # Pydantic models vs plain dicts both supported.
   if not isinstance(ann, dict):
-    ann = getattr(ann, "model_dump", lambda: {})() or {}
-  if ann.get("destructiveHint"):
+    dump = getattr(ann, "model_dump", None)
+    ann = (dump(by_alias=True) if dump is not None else {}) or {}
+  if ann.get("destructiveHint") or ann.get("destructive_hint"):
     return "destructive"
-  if ann.get("readOnlyHint"):
+  if ann.get("readOnlyHint") or ann.get("read_only_hint"):
     return "read"
   return "write"
 
@@ -194,7 +307,9 @@ class McpServerConnection:
   Async-sync bridge: ``fastmcp``'s ``Client`` is async but
   ``AgentSession`` (which calls ``call_tool``) is sync. A dedicated
   daemon thread runs an asyncio event loop; calls are dispatched via
-  ``asyncio.run_coroutine_threadsafe``.
+  ``asyncio.run_coroutine_threadsafe``. The caller of a tool can leave before
+  its call has ended. The call is the connection's from then on: it is kept
+  until it ends, and nobody takes what it ends on.
 
   Parameters
   ----------
@@ -231,6 +346,7 @@ class McpServerConnection:
     self._loop_thread = None
     self._in_process_app = None
     self._client_cm = None                            # async context mgr
+    self._left_behind = set()          # futures of calls whose worker left
 
   # ---- public API ----------------------------------------------------------
 
@@ -304,7 +420,17 @@ class McpServerConnection:
 
     On failure (server down, tool raised, cancel) the result has
     ``is_error=True`` so the dispatch loop in ``AgentSession`` surfaces it
-    to the model rather than aborting the turn.
+    to the model rather than aborting the turn. A result that has arrived is
+    returned although the cancel is set by then: what the tool did, the start
+    of a job for instance, must be known. Only its images are not kept, nor is
+    one that cannot be stored; a text item says so in the place of each.
+
+    A cancel ends the wait whatever the server and the event loop are doing: at
+    once for a call that has not entered the client, and otherwise when the
+    call has ended or ``CANCEL_GRACE_SECONDS`` have passed. A call that is
+    given up, on a cancel or because the wait for it ran out, has one result,
+    whose ``cancelled_as`` says how far it got. What the call may still do is
+    dropped.
 
     Parameters
     ----------
@@ -313,7 +439,8 @@ class McpServerConnection:
     input : dict
         Tool arguments matching the tool's input schema.
     cancel : CancelToken
-        Polled while the call is in flight; cancels the task when set.
+        Polled while the call is in flight; cancels the call when set. Read
+        again before an image of the result is stored.
     timeout : float, optional
         Base per-call timeout in seconds (default ``60.0``). Widened
         automatically for blocking long-poll tools -- see
@@ -326,25 +453,28 @@ class McpServerConnection:
     """
     if self.state != self.STATE_READY:
       return error_result("MCP server '%s' not ready" % self.config.name)
+    call = _ToolCall(cancel)
     try:
       # Blocking long-poll tools (phenix_get_status with a large wait_s) need
       # the transport timeout widened to cover the server-side wait, or the
       # call aborts at 60s while the job runs on (the running-jobs skill drives
       # wait_s up to 900). _effective_timeout is a no-op for ordinary calls.
       eff_timeout = _effective_timeout(input, timeout)
-      # The inner _async_call already bounds the call by `eff_timeout` (and
-      # polls `cancel`); give the outer wait a slightly larger bound so the
-      # inner timeout/cancel produces the error in the common case and this is
-      # only a last-resort guard against a fully wedged loop.
-      raw = self._run_async(
-        self._async_call(name, input, timeout=eff_timeout, cancel=cancel),
+      # The client bounds the call by `eff_timeout`; the wait gets a slightly
+      # larger bound, so that the client's timeout gives the error in the
+      # common case and this one is a last resort against a wedged loop.
+      raw = self._wait_for_call(
+        call, self._async_call(call, name, input, timeout=eff_timeout),
         timeout=eff_timeout + 30.0)
-      # _convert_result stays inside the try: persisting an image item can
-      # raise (e.g. an attachment-store OSError on a full disk), and that must
-      # become an error result -- not escape call_tool's never-raise contract.
-      return self._convert_result(raw)
+      # _convert_result stays inside the try: what it raises on a result it
+      # cannot read must become an error result -- not escape call_tool's
+      # never-raise contract.
+      return self._convert_result(raw, cancel)
+    except _GivenUp as exc:
+      return error_result("Tool call failed: %s" % exc,
+                          cancelled_as=call.give_up())
     except Exception as exc:
-      return error_result("Tool call failed: %s" % exc)
+      return error_result("Tool call failed: %s" % _said(exc))
 
   # ---- test hooks ----------------------------------------------------------
 
@@ -423,58 +553,62 @@ class McpServerConnection:
     raw_tools = await self._client.list_tools()
     self.tools = [self._tool_to_spec(t) for t in raw_tools]
 
-  async def _async_call(self, name, input, timeout, cancel):
-    """Run the tool call as a cancellable asyncio task.
+  async def _async_call(self, call, name, input, timeout):
+    """Run the tool call as a task, and cancel it once the call is over.
 
-    Runs the call as a ``Task`` so it can be cancelled when the chat
-    cancels. ``raise_on_error=False`` makes fastmcp return a
-    ``CallToolResult`` with ``is_error=True`` instead of raising
-    ``ToolError`` on tool-raised exceptions.
+    The one that waits for the result may be gone by then, so nothing here
+    depends on it. This stays with the task until it ends, also when the task
+    resists its cancel, and takes whatever it ends on.
 
     Parameters
     ----------
+    call : _ToolCall
+        Polled while the task runs.
     name : str
         Tool name.
     input : dict
         Tool arguments.
     timeout : float
         Per-call timeout in seconds.
-    cancel : CancelToken
-        Polled while the task runs; cancels it when set.
 
     Returns
     -------
     object
-        The raw ``CallToolResult`` from fastmcp.
+        The raw ``CallToolResult`` from fastmcp, also when the call was over
+        by the time it came.
 
     Raises
     ------
-    libtbx.utils.Sorry
-        When ``cancel`` is set before the call completes.
+    _GivenUp
+        When the call is over and has no result, whether it ended on its cancel
+        or on an error, and whether that was before or after the look at
+        ``call`` that found it over.
     """
-    coro = self._client.call_tool(
-      name, input, timeout=timeout, raise_on_error=False)
-    task = asyncio.ensure_future(coro)
-    while not task.done():
-      if cancel.is_set():
-        task.cancel()
-        try:
-          await task
-        except asyncio.CancelledError:
-          # The cancellation we just requested. Since py3.8 CancelledError is a
-          # BaseException, so a bare `except Exception` misses it -- without this
-          # branch it would escape past the `raise Sorry("Cancelled")` below
-          # (leaving it dead) and surface as an empty 'Tool call failed: '.
-          pass
-        except Exception:
-          pass            # task raised something else while unwinding -- ignore
-        # KeyboardInterrupt / SystemExit are neither caught above; they propagate.
-        raise Sorry("Cancelled")
-      try:
-        return await asyncio.wait_for(asyncio.shield(task), timeout=0.1)
-      except asyncio.TimeoutError:
-        continue
+    task = asyncio.ensure_future(
+      self._enter_client(call, name, input, timeout))
+    while not task.done() and not call.is_over:
+      await asyncio.wait({task}, timeout=_POLL_SECONDS)
+    if not task.done():
+      task.cancel()
+      await asyncio.wait({task})
+    if call.is_over and (task.cancelled() or task.exception() is not None):
+      raise _GivenUp("Cancelled")
     return task.result()
+
+  async def _enter_client(self, call, name, input, timeout):
+    """The operation of a tool call: enter the client, unless the call is over.
+
+    That is decided here, in the first step of the task, and not where the task
+    is made: a Stop can come in between, and the client would then be entered
+    for a turn that is stopped.
+
+    ``raise_on_error=False`` makes fastmcp return a ``CallToolResult`` with
+    ``is_error=True`` instead of raising ``ToolError`` on tool-raised
+    exceptions.
+    """
+    call.enter()
+    return await self._client.call_tool(
+      name, input, timeout=timeout, raise_on_error=False)
 
   # ---- conversion ----------------------------------------------------------
 
@@ -510,12 +644,22 @@ class McpServerConnection:
     """Return the risk class for ``name`` (``"write"`` if unknown)."""
     return self._risk_by_name.get(name, "write")
 
-  def _convert_result(self, raw):
+  def _convert_result(self, raw, cancel):
     """Convert a raw fastmcp result into an ``McpToolResult``.
 
     Text and resource items are copied through; image items are
     base64-decoded and persisted via ``self.storage``, with the resulting
-    sha256 referenced on the item.
+    sha256 referenced on the item. Once ``cancel`` is set no image is
+    persisted, and a text item says so in its place. So it does, with the
+    reason, for an image that cannot be stored: in a directory that cannot be
+    written, or on a full disk. The rest of the result is kept.
+
+    Parameters
+    ----------
+    raw : object
+        The ``CallToolResult`` of the call.
+    cancel : CancelToken
+        That of the call.
 
     Returns
     -------
@@ -544,8 +688,24 @@ class McpServerConnection:
             type="text",
             text="[image dropped: invalid base64 (%s)]" % exc))
           continue
-        att = self.storage.store_attachment(
-          self.conv_id, data, mime)
+        if cancel.is_set():
+          # The turn may be over, and nothing is written for one that is.
+          items.append(McpToolItem(
+            type="text", text="[image not kept: the turn was stopped]"))
+          continue
+        try:
+          att = self.storage.store_attachment(
+            self.conv_id, data, mime)
+        except Exception as exc:
+          why = " ".join(_said(exc).split())
+          try:
+            print("MCP %s: an image was not kept: %s"
+                  % (self.config.name, why), file=self.log)
+          except Exception:
+            pass                         # the log can be on the same full disk
+          items.append(McpToolItem(
+            type="text", text="[image not kept: %s]" % why))
+          continue
         items.append(McpToolItem(type="image",
                                  sha256=att.sha256, mime=mime))
       elif t == "resource":
@@ -610,20 +770,78 @@ class McpServerConnection:
     self._loop = None
     self._loop_thread = None
 
+  def _wait_for_call(self, call, coro, timeout):
+    """Submit a tool call to the loop thread and wait for it, for as long as
+    somebody wants its result.
+
+    The wait looks at the token itself, so it ends on a Stop also when the loop
+    is stalled. The future is never cancelled: that would end ``coro``, which
+    is what cancels the call when the loop runs again, and leave the call to
+    run to its end. The caller gives the call up instead (``give_up``).
+
+    Parameters
+    ----------
+    call : _ToolCall
+    coro : coroutine
+        ``_async_call`` of ``call``.
+    timeout : float
+        Maximum seconds to wait.
+
+    Returns
+    -------
+    object
+        Whatever ``coro`` returns.
+
+    Raises
+    ------
+    _GivenUp
+        On a Stop: at once if the call has not entered the client, since it
+        never will, and after ``CANCEL_GRACE_SECONDS`` otherwise. Also when
+        ``timeout`` has passed.
+    Exception
+        What ``coro`` raises.
+    """
+    import concurrent.futures
+    future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+    leave_at = time.monotonic() + timeout
+    why = ("MCP server '%s': async operation timed out after %.0fs"
+           % (self.config.name, timeout))
+    stopped = False
+    while True:
+      left = leave_at - time.monotonic()
+      concurrent.futures.wait([future],
+                              timeout=max(0.0, min(left, _POLL_SECONDS)))
+      if future.done():
+        return future.result()
+      if not stopped and call.cancel.is_set():
+        stopped, why = True, "Cancelled"
+        if call.give_up() == NOT_DISPATCHED:
+          break
+        leave_at = min(leave_at, time.monotonic() + CANCEL_GRACE_SECONDS)
+      elif left <= 0:
+        break
+    # The loop refers to its tasks only weakly, so a call that resists its
+    # cancel could be collected while it runs.
+    self._left_behind.add(future)
+    future.add_done_callback(self._left_behind.discard)
+    raise _GivenUp(why)
+
   def _run_async(self, coro, timeout=60.0):
     """Submit ``coro`` to the loop thread and block for its result.
 
-    Bounded so a wedged MCP server (a tool that never returns, a subprocess
-    stuck on startup) can't block the caller forever: ``start`` and ``stop``
-    run on the GUI thread, where an unbounded wait would freeze the chat.
+    For ``start`` and ``stop``; a tool call has a wait of its own
+    (``_wait_for_call``). Bounded so a wedged MCP server (a subprocess stuck on
+    startup, or one that does not exit) can't block the caller forever. A
+    window starts its servers on the GUI thread, which an unbounded wait would
+    freeze. As it closes it stops them on a thread that it can leave behind
+    (``agent/deadline.py``).
 
     Parameters
     ----------
     coro : coroutine
         Coroutine scheduled on the connection's event loop.
     timeout : float, optional
-        Maximum seconds to block. Defaults to ``60.0`` (matching the
-        per-call default in :meth:`call_tool`).
+        Maximum seconds to block. Defaults to ``60.0``.
 
     Returns
     -------

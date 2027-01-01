@@ -38,6 +38,10 @@ class ArtifactPanel(QtWidgets.QWidget):
     layout = QtWidgets.QVBoxLayout(self)
     layout.setContentsMargins(8, 8, 8, 8)
     self._caption_label = QtWidgets.QLabel("No artifacts yet", self)
+    # A caption comes out of a stored conversation or a tool's result: shown
+    # as text. Left to decide, the label took markup for rich text and
+    # loaded its pictures from local paths.
+    self._caption_label.setTextFormat(QtCore.Qt.PlainText)
     self._caption_label.setAlignment(QtCore.Qt.AlignCenter)
     self._caption_label.setWordWrap(True)
     layout.addWidget(self._caption_label)
@@ -176,8 +180,9 @@ class ArtifactPanel(QtWidgets.QWidget):
       return
     factory = renderer_for(art.kind)
     if factory is None:
-      widget = QtWidgets.QLabel(
-        "No renderer for artifact kind: %s" % art.kind, self)
+      widget = QtWidgets.QLabel(self)
+      widget.setTextFormat(QtCore.Qt.PlainText)    # the kind is stored text
+      widget.setText("No renderer for artifact kind: %s" % art.kind)
     else:
       widget = factory(art, self._storage)
     self._stage.addWidget(widget)
@@ -247,8 +252,11 @@ class ArtifactPanel(QtWidgets.QWidget):
       with open(path, "wb") as fh:
         fh.write(data)
     except Exception as exc:
-      QtWidgets.QMessageBox.warning(
-        self, "Save failed", str(exc))
+      # In the storage's words, which quote an identifier out of the stored
+      # conversation: shown as text, never rendered.
+      from qttbx.widgets.chat.eliding import plain_message_box
+      plain_message_box(self, QtWidgets.QMessageBox.Warning, "Save failed",
+                        str(exc)).exec_()
 
   def copy_current(self):
     """Copy the current image artifact to the system clipboard."""

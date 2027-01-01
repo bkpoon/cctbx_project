@@ -201,8 +201,9 @@ class SubagentRecord:
   # examine, hashed BY THIS LAYER at spawn time -- never supplied as prose by
   # the agent that benefits from the answer. It is what lets a later reader ask
   # "did this review measure the file as it now stands?" by re-hashing, instead
-  # of believing a brief. A path that could not be read maps to "" (recorded as
-  # unverifiable, which is not the same as unchanged).
+  # of believing a brief. A path that could not be read, or is no regular file,
+  # maps to "" (recorded as unverifiable, which is not the same as unchanged).
+  # Also empty for a child that was stopped while its files were being hashed.
   subject_digests: dict = field(default_factory=dict)
 
 

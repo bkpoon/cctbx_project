@@ -4,6 +4,7 @@ clarity, and risk-annotation derivation. Real-subprocess coverage of the
 same client lives in phenix's tst_chat_window_mcp.py
 (exercise_end_to_end_real_subprocess)."""
 
+import io
 import shutil
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from libtbx.utils import format_cpu_times, null_out, Sorry
 try:
   import fastmcp                                          # noqa: F401
 except ImportError:
-  print("fastmcp not available; skipping")
+  print("Skipped: *: fastmcp not installed")
   print("OK")
   sys.exit(0)
 
@@ -144,19 +145,9 @@ def exercise_call_tool_failure_returns_error_result():
 
 
 def exercise_cancelled_tool_names_cancellation_in_error():
-  """[F6] A cancelled tool call must surface an error_result whose message NAMES
-  the cancellation -- not an empty 'Tool call failed: '. In the cancel branch of
-  _async_call, `await task` raises asyncio.CancelledError, which on py3.8+ is a
-  BaseException and so slips past a bare `except Exception`; the intended
-  `raise Sorry("Cancelled")` was dead code, and the cancellation surfaced to
-  call_tool as an empty-message concurrent.futures.CancelledError -> error_result
-  'Tool call failed: '. Catching asyncio.CancelledError first makes the
-  Sorry("Cancelled") reachable, so the message names the cause.
-
-  Revert-proof: with the bare `except Exception` (no asyncio.CancelledError
-  branch), the result message is 'Tool call failed: ' with no cause and the
-  'cancel' substring assert fails. The fix does not touch
-  KeyboardInterrupt/SystemExit (neither is an asyncio.CancelledError)."""
+  """A cancelled tool call must surface an error_result whose message NAMES
+  the cancellation -- not an empty 'Tool call failed: ', which is what an
+  asyncio.CancelledError with no text of its own would leave of it."""
   tmp = tempfile.mkdtemp()
   try:
     conn = _conn(tmp, _build_app())
@@ -175,6 +166,116 @@ def exercise_cancelled_tool_names_cancellation_in_error():
     shutil.rmtree(tmp)
 
 
+def exercise_a_call_cancelled_as_its_result_comes_stores_nothing():
+  """The cancel comes when the tool has done its work and its result is on the
+  way: between two looks at the token, which are a tenth of a second apart.
+  What the tool did stands, the start of a job for instance, so its text and
+  its error flag are kept as the server gave them. An image is not stored, and
+  a note says so in its place. With no cancel it is stored."""
+  import base64
+  from types import SimpleNamespace
+  text = [SimpleNamespace(type="text", text=t) for t in ("job_042", "after")]
+  image = SimpleNamespace(type="image", mimeType="image/png",
+                          data=base64.b64encode(b"the bytes").decode())
+
+  def _call(content, is_error, cancelled):
+    """The converted result, and the bytes of what was stored."""
+    tmp = tempfile.mkdtemp()
+    try:
+      conn = _bare_conn(tmp)
+      cancel, stored = CancelToken(), []
+      store = conn.storage.store_attachment
+
+      def _store(conv_id, data, mime):
+        stored.append(data)
+        return store(conv_id, data, mime)
+
+      class _Client:
+        async def call_tool(self, name, input, timeout, raise_on_error):
+          if cancelled:
+            cancel.set()
+          return SimpleNamespace(is_error=is_error, content=content)
+
+      conn.storage.store_attachment = _store
+      conn._start_loop()
+      conn._client, conn.state = _Client(), conn.STATE_READY
+      try:
+        return conn.call_tool("shot", {}, cancel=cancel), stored
+      finally:
+        conn._stop_loop()
+    finally:
+      shutil.rmtree(tmp)
+
+  for is_error in (False, True):
+    content = [text[0], image, text[1]]
+    kept, stored = _call(content, is_error, cancelled=False)
+    assert [i.type for i in kept.content] == ["text", "image", "text"], kept
+    assert kept.is_error is is_error and stored == [b"the bytes"], stored
+    result, stored = _call(content, is_error, cancelled=True)
+    assert stored == [], "%d files were stored after the cancel" % len(stored)
+    assert [(i.type, i.text) for i in result.content] == [
+      ("text", "job_042"),
+      ("text", "[image not kept: the turn was stopped]"),
+      ("text", "after")], result
+    assert result.is_error is is_error, result
+    # A result with no image is the same with and without the cancel.
+    assert _call(text, is_error, True) == _call(text, is_error, False)
+
+
+def exercise_an_image_that_cannot_be_stored_leaves_the_rest_of_the_result():
+  """In a directory that cannot be written, or on a full disk, a text item
+  takes the image's place and says why. The rest of the result is what the
+  server gave, its error flag included: the start of a job, for instance, must
+  be known. The log has one line for the image, if it can be written."""
+  import base64
+  from types import SimpleNamespace
+
+  class _FullLog(io.StringIO):
+    def write(self, text):
+      raise OSError("No space left on device")
+
+  closed = io.StringIO()
+  closed.close()
+  content = [
+    SimpleNamespace(type="text", text="job_042"),
+    SimpleNamespace(type="image", mimeType="image/png",
+                    data=base64.b64encode(b"the bytes").decode()),
+    SimpleNamespace(type="text", text="after")]
+  for failed, why, is_error, log in (
+      (OSError("no space\nleft"), "no space left", False, io.StringIO()),
+      (PermissionError(" \n"), "PermissionError", True, io.StringIO()),
+      (OSError("no space"), "no space", False, _FullLog()),
+      (OSError("no space"), "no space", False, closed)):
+    tmp = tempfile.mkdtemp()
+    try:
+      conn = _bare_conn(tmp)
+      conn.log = log
+
+      def _refuse(conv_id, data, mime):
+        raise failed
+
+      class _Client:
+        async def call_tool(self, name, input, timeout, raise_on_error):
+          return SimpleNamespace(is_error=is_error, content=content)
+
+      conn.storage.store_attachment = _refuse
+      conn._start_loop()
+      conn._client, conn.state = _Client(), conn.STATE_READY
+      try:
+        result = conn.call_tool("shot", {}, cancel=CancelToken())
+      finally:
+        conn._stop_loop()
+      assert [(i.type, i.text) for i in result.content] == [
+        ("text", "job_042"), ("text", "[image not kept: %s]" % why),
+        ("text", "after")], result
+      assert result.is_error is is_error, result
+      if log is not closed and not isinstance(log, _FullLog):
+        said = log.getvalue().splitlines()
+        assert len(said) == 1 and "image" in said[0] and why in said[0], said
+    finally:
+      shutil.rmtree(tmp)
+
+
 def exercise_call_tool_when_not_ready_returns_error():
   tmp = tempfile.mkdtemp()
   try:
@@ -189,24 +290,27 @@ def exercise_call_tool_when_not_ready_returns_error():
 
 def exercise_call_tool_convert_failure_returns_error_result():
   """call_tool's never-raise contract must cover result conversion too. If
-  _convert_result raises (e.g. an attachment-store OSError when persisting
-  an image on a full disk), call_tool must return an error result rather
-  than letting the exception escape and abort the turn."""
+  _convert_result raises (on a result it cannot read, say), call_tool must
+  return an error result rather than letting the exception escape and abort
+  the turn. The result says what was raised: its text, or its name if it has
+  none."""
   tmp = tempfile.mkdtemp()
   try:
     conn = _conn(tmp, _build_app())
     conn.start()
     try:
-      def _boom(raw):
-        raise OSError("disk full")
-      # Instance attribute shadows the bound method; called as _boom(raw).
-      conn._convert_result = _boom
-      cancel = CancelToken()
-      result = conn.call_tool("echo", {"message": "hi"}, cancel=cancel)
-      assert isinstance(result, McpToolResult)
-      assert result.is_error is True
-      assert any("disk full" in (i.text or "") for i in result.content), \
-        result.content
+      for exc, said in ((TypeError("not iterable"), "not iterable"),
+                        (TypeError(), "TypeError")):
+        def _boom(raw, cancel):
+          raise exc
+        # Instance attribute shadows the bound method, so it gets no self.
+        conn._convert_result = _boom
+        cancel = CancelToken()
+        result = conn.call_tool("echo", {"message": "hi"}, cancel=cancel)
+        assert isinstance(result, McpToolResult)
+        assert result.is_error is True
+        assert [i.text for i in result.content] == [
+          "Tool call failed: " + said], result.content
     finally:
       conn.stop()
   finally:
@@ -300,7 +404,29 @@ def exercise_empty_command_raises_clear_sorry():
 def exercise_risk_derived_from_annotations():
   """The fastmcp tool annotations (readOnlyHint / destructiveHint)
   must propagate into McpServerConnection.risk_for() so the approval
-  card can colour-code by risk."""
+  card can color-code by risk.
+
+  The derivation is checked first on each shape the hints arrive in: the
+  ``mcp`` model, whose fields are snake_case under camelCase aliases (so a
+  plain ``model_dump()`` loses the names the wire uses), and a plain dict in
+  either spelling."""
+  from types import SimpleNamespace
+  from mcp.types import ToolAnnotations
+  from qttbx.widgets.chat.agent.mcp_client import _derive_risk
+
+  def tool(annotations):
+    return SimpleNamespace(annotations=annotations)
+  assert _derive_risk(tool(ToolAnnotations(readOnlyHint=True))) == "read"
+  assert _derive_risk(
+    tool(ToolAnnotations(destructiveHint=True))) == "destructive"
+  for key in ("readOnlyHint", "read_only_hint"):
+    assert _derive_risk(tool({key: True})) == "read", key
+  for key in ("destructiveHint", "destructive_hint"):
+    assert _derive_risk(tool({key: True})) == "destructive", key
+  assert _derive_risk(tool({"readOnlyHint": False})) == "write"
+  assert _derive_risk(tool(None)) == "write"
+  assert _derive_risk(SimpleNamespace()) == "write"     # no annotations at all
+
   tmp = tempfile.mkdtemp()
   try:
     conn = _conn(tmp, _build_risk_app())
@@ -440,7 +566,7 @@ def exercise_convert_result_reads_embedded_resource_fields():
       is_error = False
       content = [_Entry()]
 
-    out = conn._convert_result(_Raw())
+    out = conn._convert_result(_Raw(), CancelToken())
     assert len(out.content) == 1, out.content
     item = out.content[0]
     assert item.type == "resource", item
@@ -466,7 +592,7 @@ def exercise_convert_result_image_decode_failure_is_error_not_empty():
       is_error = False
       content = [_Entry()]
 
-    out = conn._convert_result(_Raw())
+    out = conn._convert_result(_Raw(), CancelToken())
     assert len(out.content) == 1, out.content
     item = out.content[0]
     assert item.type == "text", item
@@ -499,7 +625,7 @@ def exercise_convert_result_binary_blob_resource_is_noted_not_dropped():
       is_error = False
       content = [_Entry()]
 
-    out = conn._convert_result(_Raw())
+    out = conn._convert_result(_Raw(), CancelToken())
     item = out.content[0]
     assert item.type == "resource", item
     assert item.uri == "file:///x.bin", item.uri
@@ -530,8 +656,8 @@ def exercise_effective_timeout_widens_for_wait_s():
   assert _effective_timeout({"wait_s": 900.0}, 60.0) == 930.0
   assert _effective_timeout({"wait_s": 60}, 60.0) == 90.0
   # Adversarial / absurd values must not yield a non-finite or astronomical
-  # timeout -- that overflows concurrent.futures.Future.result(timeout=...)
-  # and orphans the in-flight poll task. They must degrade to a bounded value.
+  # timeout, with which a call to a server that does not answer would hold its
+  # worker until the user stops the turn. They must degrade to a bounded value.
   import math
   assert _effective_timeout({"wait_s": float("inf")}, 60.0) == 60.0
   assert _effective_timeout({"wait_s": "inf"}, 60.0) == 60.0
@@ -550,11 +676,11 @@ def exercise_call_tool_widens_timeout_for_wait_s_longpoll():
   try:
     conn = _conn(tmp, _build_app())
     conn.start()
-    real_run_async = conn._run_async
+    real_wait = conn._wait_for_call
     try:
       seen = {}
 
-      def _spy(coro, timeout=60.0):
+      def _spy(call, coro, timeout):
         seen["outer"] = timeout
         coro.close()                       # don't actually dispatch the call
         raw = type("_Raw", (), {})()
@@ -562,7 +688,7 @@ def exercise_call_tool_widens_timeout_for_wait_s_longpoll():
         raw.content = []
         return raw
 
-      conn._run_async = _spy
+      conn._wait_for_call = _spy
       # wait_s=900 -> effective 930 -> outer guard 930 + 30 = 960.
       conn.call_tool("phenix_get_status",
                      {"job_id": "j", "wait_s": 900}, cancel=CancelToken())
@@ -572,7 +698,7 @@ def exercise_call_tool_widens_timeout_for_wait_s_longpoll():
       conn.call_tool("echo", {"message": "hi"}, cancel=CancelToken())
       assert seen["outer"] == 90.0, seen
     finally:
-      conn._run_async = real_run_async     # restore before stop()
+      conn._wait_for_call = real_wait
       conn.stop()
   finally:
     shutil.rmtree(tmp)
@@ -588,6 +714,8 @@ def exercise():
   exercise_call_tool_text_round_trips()
   exercise_call_tool_failure_returns_error_result()
   exercise_cancelled_tool_names_cancellation_in_error()
+  exercise_a_call_cancelled_as_its_result_comes_stores_nothing()
+  exercise_an_image_that_cannot_be_stored_leaves_the_rest_of_the_result()
   exercise_call_tool_when_not_ready_returns_error()
   exercise_call_tool_convert_failure_returns_error_result()
   exercise_start_failure_after_connect_closes_client()

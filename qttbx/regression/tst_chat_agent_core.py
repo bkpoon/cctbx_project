@@ -4,11 +4,14 @@ sentinels (errors.py), and the conversation data model (conversation.py).
 These are the types every backend touches; the tests are tiny, so they live
 together."""
 
+import threading
 from datetime import datetime
+from types import SimpleNamespace
 
 from libtbx.test_utils import Exception_expected
 from libtbx.utils import format_cpu_times
 
+from qttbx.widgets.chat.agent import base
 from qttbx.widgets.chat.agent.base import (
   Agent, ToolSpec)
 from qttbx.widgets.chat.agent.conversation import (
@@ -20,6 +23,8 @@ from qttbx.widgets.chat.agent.events import (
   ImageEmitted, TextDelta, Thinking, ToolResultsBatched,
   ToolUseRequested, TurnDone)
 from qttbx.widgets.chat.agent.events import TokenUsage as TokenUsageEvent
+from qttbx.widgets.chat.agent.turn import (
+  KIND_CANCELLED, Turn, TurnOutcome, slot_for)
 
 
 # ---- Agent ABC + ToolSpec ------------------------------------------------
@@ -43,6 +48,76 @@ def exercise_agent_is_abstract():
     pass
   else:
     raise Exception_expected
+
+
+def exercise_the_drain_bound_of_an_agent():
+  """How long a stopped worker of this agent may take. An agent states its
+  own, as a value or as a property; one that states none, for not deriving
+  from ``Agent``, gets what the base class says."""
+  class _Bare(Agent):
+    def stream_turn(self, conversation, tools, cancel):
+      return iter(())
+
+    def resolve_credentials(self, cli_override=None):
+      return None
+
+    def credentials_dialog_class(self):
+      return None
+
+  class _Slow(_Bare):
+    drain = 2.0
+
+    @property
+    def cancel_drain_seconds(self):
+      return 3 * self.drain + 1.0
+
+  slow = _Slow()
+  assert base.cancel_drain_seconds_of(_Bare()) == 5.0
+  assert base.cancel_drain_seconds_of(slow) == 7.0
+  slow.drain = 0.5
+  assert base.cancel_drain_seconds_of(slow) == 2.5
+  own = SimpleNamespace(cancel_drain_seconds=0.25)
+  assert base.cancel_drain_seconds_of(own) == 0.25
+  assert base.cancel_drain_seconds_of(object()) == 5.0
+
+
+def exercise_the_drain_bound_counts_the_sub_agents_at_work():
+  """A stopped turn is over when its sub-agents have returned, so its worker
+  may take as long as the slowest of them: the largest of what the agent says
+  and what those of the open children say, at any depth. With no turn, or
+  none of its children open, it is what the agent says."""
+  def agent(seconds):
+    return SimpleNamespace(cancel_drain_seconds=seconds)
+
+  def at_work(agent, parent):
+    turn = Turn("c1", parent=parent)
+    turn.bind(agent=agent)
+    return turn
+
+  driven = agent(5.0)
+  turn = Turn("c1")
+  turn.bind(agent=driven)
+  quick = at_work(agent(0.5), turn)
+  slow = at_work(agent(16.1), quick)
+  assert base.cancel_drain_seconds_of(driven) == 5.0, "it runs no turn yet"
+  slot_for(driven).take(turn)
+  try:
+    assert base.cancel_drain_seconds_of(driven) == 16.1
+    turn.request_cancel("stop")
+    assert base.cancel_drain_seconds_of(driven) == 16.1
+    slow.close(TurnOutcome(kind=KIND_CANCELLED))
+    assert base.cancel_drain_seconds_of(driven) == 5.0, "a quicker one counts"
+    bare = at_work(object(), turn)       # states none: what Agent says
+    driven.cancel_drain_seconds = 1.0
+    assert base.cancel_drain_seconds_of(driven) == 5.0
+    for child in (bare, quick):
+      child.close(TurnOutcome(kind=KIND_CANCELLED))
+    assert base.cancel_drain_seconds_of(driven) == 1.0
+    at_work(agent(16.1), turn)
+    assert base.cancel_drain_seconds_of(driven) == 16.1
+  finally:
+    slot_for(driven).free(turn)
+  assert base.cancel_drain_seconds_of(driven) == 1.0, "its worker is back"
 
 
 def exercise_subclass_must_implement_methods():
@@ -231,6 +306,30 @@ def exercise_cancel_token_set_and_check():
   assert tok.is_set()
 
 
+def exercise_waiting_on_a_cancel_token():
+  """The wait is over at once for a token that is set, before or during the
+  wait, and says so. Otherwise it ends at its time-out."""
+  token = CancelToken()
+  assert token.wait(0.01) is False
+  got = []
+  waiting = threading.Event()
+
+  def wait():
+    waiting.set()
+    got.append(token.wait(60))
+
+  worker = threading.Thread(target=wait, daemon=True)
+  worker.start()
+  assert waiting.wait(10)
+  worker.join(0.1)
+  assert worker.is_alive(), "the wait was over with the token not set"
+  token.set()
+  worker.join(10)
+  assert not worker.is_alive(), "the token did not wake the thread"
+  assert got == [True], got
+  assert token.wait(60) is True and token.wait(0) is True
+
+
 def exercise_agent_error_defaults_recoverable():
   e = AgentError(message="hello")
   assert e.message == "hello"
@@ -377,6 +476,8 @@ def exercise():
   exercise_tool_spec_basic()
   exercise_agent_is_abstract()
   exercise_subclass_must_implement_methods()
+  exercise_the_drain_bound_of_an_agent()
+  exercise_the_drain_bound_counts_the_sub_agents_at_work()
   exercise_subclass_with_methods_instantiable()
   exercise_agent_effort_default_and_setter()
   exercise_classify_error_text_matches_whole_phrases_only()
@@ -396,6 +497,7 @@ def exercise():
   # errors
   exercise_cancel_token_starts_clear()
   exercise_cancel_token_set_and_check()
+  exercise_waiting_on_a_cancel_token()
   exercise_agent_error_defaults_recoverable()
   exercise_agent_error_non_recoverable()
   exercise_turn_cancelled_is_exception()

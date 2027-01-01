@@ -11,7 +11,7 @@ from libtbx.utils import format_cpu_times
 try:
   from qttbx.qt import QtWidgets
 except ImportError:
-  print("PySide2/PySide6 not available; skipping")
+  print("Skipped: *: PySide2/PySide6 not available")
   print("OK")
   sys.exit(0)
 
@@ -87,6 +87,60 @@ def exercise_send_gate_refusal_keeps_the_draft():
   w.click_send()
   assert len(received) == 1 and received[0][0] == "precious draft", received
   assert w.text() == "" and w._attachments == []
+
+
+def exercise_clear_leaves_nothing_of_the_draft():
+  """``clear`` empties the composer as a whole: the chips go with the text, and
+  the next send carries nothing that was attached before."""
+  w = _input()
+  w.set_text("look at these")
+  for name in ("a.png", "b.png"):
+    assert w.attach_bytes(b"\x89PNG\r\n\x1a\nfake", "image/png", filename=name)
+  assert w.attachment_count() == 2 and not w._chip_bar.isHidden()
+  w.clear()
+  assert w.text() == "" and w.attachment_count() == 0, (
+    w.text(), w._attachments)
+  assert w._chip_layout.count() == 0 and w._chip_bar.isHidden()
+  received = []
+  w.send.connect(lambda msg, atts: received.append((msg, atts)))
+  w.click_send()
+  assert received == [], "it is empty, and was sent: %r" % received
+  w.set_text("hello")
+  w.click_send()
+  assert received == [("hello", [])], received
+
+
+def exercise_attachment_chip_shows_the_name_as_text():
+  """A chip names the file it stands for. A QLabel left to decide takes
+  markup for rich text and loads its pictures itself, so a file named
+  ``<img src='/a/local/file'>`` opened that file when the chip was drawn."""
+  import os, shutil, tempfile
+  from qttbx.qt import QtCore, QtGui
+  w = _input()
+  tmp = tempfile.mkdtemp()
+  labels = []
+  try:
+    picture = os.path.join(tmp, "tall.png")
+    image = QtGui.QImage(40, 400, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("red"))
+    assert image.save(picture), picture
+    name = "<img src='%s'>" % picture
+    w.attach_bytes(b"\x89PNG\r\n\x1a\nfake", "image/png", filename=name)
+    labels = [c for c in w._chip_bar.findChildren(QtWidgets.QLabel)
+              if c.text() == name]
+    assert len(labels) == 1, [c.text() for c in
+                              w._chip_bar.findChildren(QtWidgets.QLabel)]
+    assert labels[0].textFormat() == QtCore.Qt.PlainText
+    assert labels[0].sizeHint().height() < 200, labels[0].sizeHint()
+  finally:
+    # Taken down here, not left to the garbage collector: a chip's button
+    # holds the input in a cycle, and collected in the middle of a later
+    # exercise's QApplication.setPalette the widgets went from under Qt.
+    del labels
+    w.close()
+    w.deleteLater()
+    QtWidgets.QApplication.processEvents()
+    shutil.rmtree(tmp)
 
 
 def exercise_attach_bytes_appears_in_send_payload():
@@ -210,7 +264,14 @@ def exercise_search_button_next_to_attach_emits_signal():
   w.show()
   app.processEvents()
   assert w._search_btn.x() < w._attach_btn.x()
-  assert w._search_btn.y() == w._attach_btn.y()
+  # Same row, judged by the vertical centers. The tops need not be equal:
+  # where the emoji glyph is taller than a line of text (Linux with Noto
+  # Color Emoji: 24 px against 21) the emoji buttons are 31 px high, the
+  # '@' button 28, and the row centers the shorter one a pixel lower. Rows
+  # are a whole button height apart, so one pixel still tells them apart.
+  search, attach = w._search_btn.geometry(), w._attach_btn.geometry()
+  assert abs(search.center().y() - attach.center().y()) <= 1, (
+    search, attach)
   # Focus proxy: focusing the composite lands in the editor (used by
   # the search bar's close-refocus path).
   assert w.focusProxy() is w._edit
@@ -559,6 +620,50 @@ def exercise_set_history_swaps_recall_list_and_resets_navigation():
   assert w.text() == "draftB", w.text()
 
 
+def exercise_set_history_can_keep_a_draft_that_was_put_aside():
+  """The host gives the composer another list while the user is at it. With
+  ``keep_draft`` nothing that was typed goes: neither the draft, nor what was
+  put aside of it as Up recalled an earlier message, which Down brings back, also
+  where the new list is empty; nor a change that was made to the recalled one.
+  Up goes on from the newest entry of the new list. A second list changes
+  nothing about that. Without ``keep_draft`` what was put aside is gone."""
+  from qttbx.qt import QtCore
+  up, down = QtCore.Qt.Key_Up, QtCore.Qt.Key_Down
+  for lists in ([["n1", "n2"]], [[]], [["n1"], []], [[], ["n1", "n2"]]):
+    for change in ("", " and more"):
+      w = _new_input()
+      w.set_history(["a1", "a2", "a3"])
+      w.set_text("my draft")
+      _press(w, up)
+      _press(w, up)
+      w._edit.insertPlainText(change)
+      shown = w.text()
+      assert shown == "a2" + change, shown
+      for new in lists:
+        w.set_history(new, keep_draft=True)
+        assert w.text() == shown, (lists, w.text())
+      _press(w, up)
+      assert w.text() == (new[-1] if new else shown), (lists, w.text())
+      for _ in range(2):
+        _press(w, down)
+        assert w.text() == "my draft", (lists, w.text())
+  # Nothing is put aside: the draft is what is on the screen.
+  w = _new_input()
+  w.set_history(["a1"])
+  w.set_text("my draft")
+  w.set_history(["n1"], keep_draft=True)
+  _press(w, down)
+  assert w.text() == "my draft", w.text()
+  _press(w, up)
+  assert w.text() == "n1", w.text()
+  _press(w, down)
+  assert w.text() == "my draft", w.text()
+  _press(w, up)
+  w.set_history(["o1"])
+  _press(w, down)
+  assert w.text() == "n1", w.text()
+
+
 def exercise_set_history_drops_blank_entries():
   """set_history honors its contract: empty and whitespace-only entries
   are dropped so a blank, invisible line never surfaces during recall."""
@@ -814,6 +919,8 @@ def exercise():
   exercise_empty_send_is_no_op()
   exercise_set_busy_toggles_to_stop()
   exercise_send_gate_refusal_keeps_the_draft()
+  exercise_clear_leaves_nothing_of_the_draft()
+  exercise_attachment_chip_shows_the_name_as_text()
   exercise_attach_bytes_appears_in_send_payload()
   exercise_unsupported_mime_is_dropped_with_warning()
   exercise_oversized_image_is_resampled()
@@ -836,6 +943,7 @@ def exercise():
   exercise_sent_message_is_appended_to_history()
   exercise_up_arrow_below_first_line_moves_cursor_not_history()
   exercise_set_history_swaps_recall_list_and_resets_navigation()
+  exercise_set_history_can_keep_a_draft_that_was_put_aside()
   exercise_set_history_drops_blank_entries()
   exercise_dropped_file_url_not_inserted_as_text()
   exercise_disallowed_file_is_not_read_before_mime_rejection()

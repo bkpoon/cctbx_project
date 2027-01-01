@@ -15,7 +15,7 @@ from libtbx.utils import format_cpu_times, null_out
 try:
   from qttbx.qt import QtWidgets
 except ImportError:
-  print("PySide2/PySide6 not available; skipping")
+  print("Skipped: *: PySide2/PySide6 not available")
   print("OK")
   sys.exit(0)
 
@@ -77,28 +77,206 @@ def exercise_raw_html_in_markdown_is_not_rendered_as_rich_text():
 
 
 def exercise_loadresource_refuses_local_file():
-  """Even a markdown image (``![](file:///...)``) -- which is plain
-  markdown, not raw HTML -- must not read a local file. loadResource is
-  overridden to refuse every external resource; inline chat images go
-  through ImageCell, not this view."""
+  """A markdown image (``![](file:///...)``) -- which is plain markdown, not
+  raw HTML -- must not read a local file. Through the real render path: Qt 5
+  takes an empty answer from loadResource for "not loaded" and reads the
+  file itself, so calling the override alone showed nothing. Inline chat
+  images go through ImageCell, not this view."""
   from qttbx.qt import QtCore, QtGui
   from qttbx.widgets.chat.markdown_view import MarkdownView
   app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
   from qttbx.widgets.font_init import init_default_app_font
   init_default_app_font(app)
-  v = MarkdownView()
+  image_type = int(QtGui.QTextDocument.ImageResource)
+
+  def rendered(target):
+    v = MarkdownView()
+    v.resize(400, 300)
+    v.append_markdown("before\n\n![x](%s)\n\nafter" % target)
+    v.document().setTextWidth(400)                   # lays the document out
+    height = v.document().size().height()
+    held = v.document().resource(image_type, QtCore.QUrl(target))
+    v.close()
+    return height, held
+
   d = tempfile.mkdtemp()
   try:
+    picture = os.path.join(d, "tall.png")
+    image = QtGui.QImage(40, 400, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("red"))
+    assert image.save(picture), picture
     secret = os.path.join(d, "secret.txt")
     with open(secret, "w") as fh:
       fh.write("TOP-SECRET")
-    res = v.loadResource(int(QtGui.QTextDocument.ImageResource),
-                         QtCore.QUrl.fromLocalFile(secret))
-    assert not res, res
-    data = bytes(res) if res else b""
-    assert b"TOP-SECRET" not in data, data
+    plain, _ = rendered("no_such_file_for_this_test.png")
+    # By URL and by bare absolute path: neither draws the 400 px picture.
+    for target in (QtCore.QUrl.fromLocalFile(picture).toString(), picture):
+      height, held = rendered(target)
+      assert height < plain + 100, (target, height, plain)
+      # What stands in for it can be seen, so the reader knows a picture
+      # was withheld, and is nothing like the picture.
+      assert isinstance(held, (QtGui.QImage, QtGui.QPixmap)), (target, held)
+      assert 8 <= held.height() < 100 and 8 <= held.width() < 100, (
+        target, held.size())
+    # A file that is no image: its bytes do not land in the document.
+    for target in (QtCore.QUrl.fromLocalFile(secret).toString(), secret):
+      _, held = rendered(target)
+      data = bytes(held) if isinstance(held, QtCore.QByteArray) else b""
+      assert b"TOP-SECRET" not in data, (target, data)
+    # Every kind of resource gets an answer Qt will not replace by reading
+    # the file: one that is not null. A new view for each, since a document
+    # keeps the first answer for a URL whatever kind is asked for next.
+    for kind in ("HtmlResource", "ImageResource", "StyleSheetResource"):
+      v = MarkdownView()
+      got = v.document().resource(
+        int(getattr(QtGui.QTextDocument, kind)),
+        QtCore.QUrl.fromLocalFile(secret))
+      data = bytes(got) if isinstance(got, QtCore.QByteArray) else b""
+      assert got is not None and b"TOP-SECRET" not in data, (kind, got)
   finally:
     shutil.rmtree(d)
+
+
+def _hover_link(app, view, word):
+  """Put the pointer on ``word`` in ``view`` as a hover does, and return the
+  tooltip Qt then holds and the height of the label it shows it in."""
+  from qttbx.qt import QtCore, QtGui
+  view.show()
+  app.processEvents()
+  pos = view.cursorRect(view.document().find(word)).center()
+  event = QtGui.QHelpEvent(QtCore.QEvent.ToolTip, pos,
+                           view.viewport().mapToGlobal(pos))
+  QtWidgets.QApplication.sendEvent(view.viewport(), event)
+  app.processEvents()
+  text = QtWidgets.QToolTip.text()
+  labels = [w for w in app.topLevelWidgets()
+            if w.objectName() == "qtooltip_label" and w.isVisible()]
+  height = max([w.sizeHint().height() for w in labels] or [0])
+  QtWidgets.QToolTip.hideText()
+  app.processEvents()
+  return text, height
+
+
+def exercise_a_link_title_is_shown_as_text():
+  """A markdown link may carry a title, ``[text](url "title")``, which Qt
+  shows as the link's tooltip -- and a tooltip takes markup for rich text
+  and loads its pictures itself, past ``loadResource``: a title of
+  ``<img src='/a/local/file'>`` opened that file on a hover, and a FIFO
+  there hung the window. The title is shown as the text it is."""
+  from qttbx.qt import QtGui
+  from qttbx.widgets.chat.markdown_view import MarkdownView
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  d = tempfile.mkdtemp()
+  try:
+    picture = os.path.join(d, "tall.png")
+    image = QtGui.QImage(40, 400, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("red"))
+    assert image.save(picture), picture
+
+    def hovered(title):
+      v = MarkdownView()
+      v.resize(500, 200)
+      v.append_markdown('see [linkword](https://example.org "%s") here'
+                        % title)
+      try:
+        return _hover_link(app, v, "linkword")
+      finally:
+        v.close()
+    text, height = hovered("<img src='%s'>" % picture)
+    assert 0 < height < 200, height            # no 400 px picture in it
+    shown = QtGui.QTextDocument()
+    shown.setHtml(text)
+    assert "<img src=" in shown.toPlainText(), (text, shown.toPlainText())
+    text, height = hovered("<b>bold</b> &amp; so on")
+    shown.setHtml(text)
+    assert shown.toPlainText() == "<b>bold</b> &amp; so on", text
+    # An ordinary title is the tooltip, unchanged.
+    text, height = hovered("where this goes")
+    assert text == "where this goes" and height > 0, (text, height)
+    # No title, no tooltip.
+    v = MarkdownView()
+    v.resize(500, 200)
+    v.append_markdown("see [linkword](https://example.org) here")
+    try:
+      text, height = _hover_link(app, v, "linkword")
+    finally:
+      v.close()
+    assert text == "" and height == 0, (text, height)
+  finally:
+    shutil.rmtree(d)
+
+
+def exercise_the_stand_in_for_a_picture_needs_no_icon_of_qt():
+  """What stands in for a withheld picture is an icon out of Qt's own
+  resources. A build without it would hand Qt a null image, which Qt takes
+  for "not loaded" and reads the file after all; so there is a second
+  stand-in, drawn here."""
+  from qttbx.qt import QtCore, QtGui
+  from qttbx.widgets.chat import markdown_view
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  image_type = int(QtGui.QTextDocument.ImageResource)
+  d = tempfile.mkdtemp()
+  icon = markdown_view._WITHHELD_ICON
+  try:
+    picture = os.path.join(d, "tall.png")
+    image = QtGui.QImage(40, 400, QtGui.QImage.Format_RGB32)
+    image.fill(QtGui.QColor("red"))
+    assert image.save(picture), picture
+    assert not QtGui.QImage(icon).isNull(), icon    # this build has it
+    markdown_view._WITHHELD_ICON = ":/no/such/icon/in/any/build.png"
+
+    def rendered(target):
+      v = markdown_view.MarkdownView()
+      v.resize(400, 300)
+      v.append_markdown("before\n\n![x](%s)\n\nafter" % target)
+      v.document().setTextWidth(400)
+      height = v.document().size().height()
+      held = v.document().resource(image_type, QtCore.QUrl(target))
+      v.close()
+      return height, held
+    plain, _ = rendered("no_such_file_for_this_test.png")
+    height, held = rendered(picture)
+    assert height < plain + 100, (height, plain)
+    assert isinstance(held, (QtGui.QImage, QtGui.QPixmap)), held
+    assert not held.isNull(), held
+    assert 8 <= held.height() < 100 and 8 <= held.width() < 100, held.size()
+  finally:
+    markdown_view._WITHHELD_ICON = icon
+    shutil.rmtree(d)
+
+
+def exercise_loadresource_reads_the_kind_however_it_is_named():
+  """Qt asks for a resource by kind. PySide2 names the kinds by a type that
+  ``int()`` reads; a binding that names them by a plain ``enum.Enum`` would
+  have made ``int()`` raise, and an override that raises answers nothing,
+  so Qt reads the file. Whatever names the kind, there is an answer, and
+  where the kind cannot be read it is the one that holds for every kind."""
+  import enum
+  from qttbx.qt import QtCore, QtGui
+  from qttbx.widgets.chat.markdown_view import MarkdownView
+  QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+  image, html = (int(QtGui.QTextDocument.ImageResource),
+                 int(QtGui.QTextDocument.HtmlResource))
+  Plain = enum.Enum("Plain", {"ImageResource": image, "HtmlResource": html})
+  Whole = enum.IntEnum("Whole", {"ImageResource": image,
+                                 "HtmlResource": html})
+  url = QtCore.QUrl("file:///no/such/file.png")
+  v = MarkdownView()
+  try:
+    for kind in (image, QtGui.QTextDocument.ImageResource,
+                 Plain.ImageResource, Whole.ImageResource):
+      got = v.loadResource(kind, url)
+      assert isinstance(got, QtGui.QImage) and not got.isNull(), (kind, got)
+    for kind in (html, QtGui.QTextDocument.HtmlResource, Plain.HtmlResource,
+                 Whole.HtmlResource):
+      got = v.loadResource(kind, url)
+      assert isinstance(got, QtCore.QByteArray) and bytes(got) == b" ", (
+        kind, got)
+    for kind in (object(), None, "ImageResource"):
+      got = v.loadResource(kind, url)
+      assert isinstance(got, QtGui.QImage) and not got.isNull(), (kind, got)
+  finally:
+    v.close()
 
 
 def exercise_escape_approx_tildes_is_narrow():
@@ -430,6 +608,7 @@ def exercise_is_tool_result_answer_predicate():
 
 
 def exercise_image_renders_link_to_attachment_when_storage_present():
+  from qttbx.regression.chat_test_support import save_and_release
   from qttbx.widgets.chat.agent.storage import ConversationStorage
   from qttbx.widgets.chat.markdown_export import conversation_to_markdown
   from qttbx.qt import QtCore, QtGui
@@ -440,7 +619,7 @@ def exercise_image_renders_link_to_attachment_when_storage_present():
   try:
     storage = ConversationStorage(project_dir=tmp, log=null_out())
     conv, Message, ContentBlock, now = _make_conv()
-    storage.save(conv)
+    save_and_release(storage, conv)
     img = QtGui.QImage(2, 2, QtGui.QImage.Format_ARGB32)
     img.fill(QtGui.QColor(0, 255, 0))
     buf = QtCore.QBuffer()
@@ -561,6 +740,9 @@ def exercise():
   exercise_auto_height_no_scrollbar()
   exercise_raw_html_in_markdown_is_not_rendered_as_rich_text()
   exercise_loadresource_refuses_local_file()
+  exercise_a_link_title_is_shown_as_text()
+  exercise_the_stand_in_for_a_picture_needs_no_icon_of_qt()
+  exercise_loadresource_reads_the_kind_however_it_is_named()
   exercise_escape_approx_tildes_is_narrow()
   exercise_escape_approx_tildes_skips_code()
   exercise_approx_tilde_not_rendered_as_strikethrough()

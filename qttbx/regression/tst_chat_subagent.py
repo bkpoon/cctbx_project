@@ -7,6 +7,7 @@ the record and never on the parent; and because a child has no user, every
 approval it hits must resolve rather than park the parent's worker.
 """
 
+import io
 import shutil
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from libtbx.utils import Sorry, format_cpu_times, null_out
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from qttbx.regression.chat_test_support import hold_conversation
 from qttbx.widgets.chat.agent.base import ToolSpec
 from qttbx.widgets.chat.agent.conversation import (
   Conversation, ContentBlock, Message, TokenUsage, now)
@@ -32,10 +34,10 @@ from qttbx.widgets.chat.agent.events import (
   TokenUsage as TokenUsageEvent, TurnDone)
 from qttbx.widgets.chat.agent.profile import Profile
 from qttbx.widgets.chat.agent.session import AgentSession
-from qttbx.widgets.chat.agent.storage import ConversationStorage
 from qttbx.widgets.chat.agent.subagent import (
   RUN_SUBAGENT_DESCRIPTION, register_run_subagent, run_child)
 from qttbx.widgets.chat.agent.tools import ToolPolicy, ToolRegistry
+from qttbx.widgets.chat.agent.turn import Turn
 
 from tst_chat_session import FakeAgent
 
@@ -47,17 +49,20 @@ _DEADLINE_S = 20.0
 
 
 def _parent(project_dir, **profile_kwargs):
-  """Build a depth-0 parent session with a real storage."""
-  storage = ConversationStorage(Path(project_dir), log=null_out())
+  """Build a depth-0 parent session that holds its conversation in a real
+  storage."""
   conv = Conversation.new(profile_name="parent", model="parent-model")
-  storage.save(conv)
+  storage, lease = hold_conversation(conv, project_dir=project_dir)
+  assert storage.save(conv, lease=lease)
   kwargs = dict(subagents_max_depth=1)
   kwargs.update(profile_kwargs)
-  return AgentSession(
+  session = AgentSession(
     agent=FakeAgent([]), conversation=conv, storage=storage,
     tools=ToolRegistry(log=null_out()), policy=ToolPolicy(default="allow"),
     profile=Profile(name="parent", model="parent-model", **kwargs),
-    depth=0, log=null_out()), storage
+    depth=0, log=null_out())
+  session.lease = lease
+  return session, storage
 
 
 class _CancellingAgent(FakeAgent):
@@ -354,7 +359,7 @@ def exercise_child_depth_is_derived_from_the_parent():
     parent, storage = _parent(tmp)
     spawned = []
 
-    def _build(profile_name, model, backend):
+    def _build(profile_name, model, backend, turn=None):
       spawned.append((profile_name, model, backend))
       return _bundle([[TextDelta(text="GRANDCHILD RAN"),
                        TurnDone(stop_reason="end_turn")]])
@@ -402,8 +407,8 @@ def exercise_an_ask_policy_is_denied_not_parked():
   """A child has no user, so an 'ask' must resolve rather than block.
 
   ToolPolicy's default IS 'ask', so the most natural child bundle walks
-  straight into this. Parking would wedge the parent's worker past even the
-  parent's Stop (the shared CancelToken is not polled while parked).
+  straight into this. Parking would hold the parent's worker until the user
+  stopped the turn.
   """
   tmp = tempfile.mkdtemp()
   try:
@@ -470,7 +475,7 @@ def exercise_tool_returns_the_child_final_text():
     parent, storage = _parent(tmp)
     calls = []
 
-    def _build(profile_name, model, backend):
+    def _build(profile_name, model, backend, turn=None):
       calls.append((profile_name, model, backend))
       return _bundle([[TextDelta(text="CHILD SAYS OK"),
                        TurnDone(stop_reason="end_turn")]])
@@ -502,7 +507,7 @@ def exercise_tool_passes_the_parent_turn_cap():
                TurnDone(stop_reason="tool_use")],
               [TextDelta(text="SECOND"), TurnDone(stop_reason="end_turn")]]
     register_run_subagent(
-      parent.tools, lambda profile_name, model, backend: _bundle(script))
+      parent.tools, lambda *args, **kwds: _bundle(script))
     result = parent.tools.invoke_builtin(
       "run_subagent", {"task": "measure"}, cancel=CancelToken(),
       session=parent, tool_use_id="t1")
@@ -525,7 +530,7 @@ def exercise_tool_refuses_when_disabled_or_taskless():
   """
   tmp = tempfile.mkdtemp()
 
-  def _build(profile_name, model, backend):
+  def _build(profile_name, model, backend, turn=None):
     return _bundle([[TextDelta(text="SPAWNED"),
                      TurnDone(stop_reason="end_turn")]])
 
@@ -783,14 +788,14 @@ def exercise_a_capped_child_still_reports_what_it_found():
     # API shape: the residual carries the next round's tool_use blocks and no
     # text at all, so "has content" is not the same question as "said
     # something".
-    bundle = _bundle([[TextDelta(text="FINDINGS: density unmodelled at B:7"),
+    bundle = _bundle([[TextDelta(text="FINDINGS: density unmodeled at B:7"),
                        ToolUseRequested(id="tu1", name="noop", input={}),
                        TurnDone(stop_reason="tool_use")],
                       [ToolUseRequested(id="tu2", name="noop", input={}),
                        TurnDone(stop_reason="tool_use")]])
     record = _run_child(parent, "review", bundle, CancelToken(),
                         tool_use_id="t2", max_turns=2)
-    assert "density unmodelled at B:7" in record.final_text, record.final_text
+    assert "density unmodeled at B:7" in record.final_text, record.final_text
     assert record.incomplete_reason == "turn_cap", record.incomplete_reason
   finally:
     shutil.rmtree(tmp, ignore_errors=True)
@@ -926,6 +931,82 @@ def exercise_a_child_image_lands_under_the_parent_conversation():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def exercise_a_child_goes_on_without_an_image_that_cannot_be_stored():
+  """A child's image is stored in the parent's directory, which may be one
+  that cannot be written. The child finishes, and its record says why the
+  image is not there. What stands in for the image is not the child's own
+  text: it is no part of the report the parent reads, it does not hide the
+  findings of the round before, and a child that wrote nothing else is said
+  to have produced no text."""
+  image = ImageEmitted(data=b"\x89PNG not-really", caption="map",
+                       mime="image/png")
+  found = [TextDelta(text="FINDINGS: a gap at B:7"),
+           ToolUseRequested(id="tu1", name="noop", input={}),
+           TurnDone(stop_reason="tool_use")]
+  silent = [image, ToolUseRequested(id="tu2", name="noop", input={}),
+            TurnDone(stop_reason="tool_use")]
+  done = TurnDone(stop_reason="end_turn")
+  stand_in = "[image not kept: no space left]"
+  tmp = tempfile.mkdtemp()
+
+  def full(conv_id, data, mime):
+    raise OSError("no space left")
+
+  try:
+    parent, storage = _parent(tmp)
+    storage.store_attachment = full
+    for script, max_turns, reason, report in (
+        ([[TextDelta(text="see the map"), image, done]], 5, "",
+         "see the map"),
+        ([found, silent], 2, "turn_cap",
+         "FINDINGS: a gap at B:7\n[Subagent stopped at turn cap (2)]"),
+        ([[image, done]], 5, "", "[Subagent produced no text]")):
+      record = _run_child(parent, "task", _bundle(script), CancelToken(),
+                          tool_use_id="t1", max_turns=max_turns)
+      assert record.incomplete_reason == reason, (
+        report, record.incomplete_reason)
+      assert record.final_text == report, (report, record.final_text)
+      texts = [b.data["text"] for m in record.messages for b in m.content
+               if m.role == "assistant" and b.type == "text"]
+      assert texts.count(stand_in) == 1, texts
+  finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def exercise_a_log_that_cannot_be_written_costs_no_childs_report():
+  """What fails once a child has finished -- the store of its record, or what
+  the caller adds to its report -- is said in the session log. On a full disk
+  that fails as well, and the parent still gets the report."""
+  class Full(io.StringIO):
+    def write(self, text):
+      tried.append(text)
+      raise OSError("No space left on device")
+
+  def fails(*args, **kwds):
+    raise OSError("disk full")
+
+  for what, said in (("record", "record not saved: disk full"),
+                     ("annotation", "annotator failed: disk full")):
+    tried = []
+    tmp = tempfile.mkdtemp()
+    try:
+      parent, storage = _parent(tmp)
+      parent.log = Full()
+      bundle = _bundle([[TextDelta(text="FINDINGS: a gap at B:7"),
+                         TurnDone(stop_reason="end_turn")]])
+      if what == "record":
+        storage.store_subagent = fails
+      else:
+        bundle.annotate_result = fails
+      record = _run_child(parent, "task", bundle, CancelToken(),
+                          tool_use_id="t1", max_turns=5)
+      assert record.final_text == "FINDINGS: a gap at B:7", (
+        what, record.final_text)
+      assert any(said in text for text in tried), (what, tried)
+    finally:
+      shutil.rmtree(tmp, ignore_errors=True)
+
+
 def exercise_the_final_text_walk_back_is_bounded():
   """Skipping the residual must not reach back into superseded rounds.
 
@@ -964,14 +1045,14 @@ def exercise_the_final_text_walk_back_is_bounded():
     assert "turn cap" in record.final_text.lower(), record.final_text
     # The control, and the reason the bound is 1 and not 0: ONE residual is
     # exactly what a cap leaves, and the round before it must still be read.
-    bundle = _bundle([[TextDelta(text="FINDINGS: density unmodelled at B:7"),
+    bundle = _bundle([[TextDelta(text="FINDINGS: density unmodeled at B:7"),
                        ToolUseRequested(id="tu1", name="noop", input={}),
                        TurnDone(stop_reason="tool_use")],
                       [ToolUseRequested(id="tu2", name="noop", input={}),
                        TurnDone(stop_reason="tool_use")]])
     record = _run_child(parent, "review", bundle, CancelToken(),
                         tool_use_id="t2", max_turns=2)
-    assert "density unmodelled at B:7" in record.final_text, record.final_text
+    assert "density unmodeled at B:7" in record.final_text, record.final_text
   finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1108,7 +1189,7 @@ def exercise_one_denial_is_recorded_once():
   An unanswerable ``ask`` was counted TWICE: once by
   ``_HeadlessApprovals.open``, which decides it, and again by the dispatch
   loop, which recorded every ``deny`` decision whatever settled it -- and
-  labelled the second copy "tool policy", which is the one thing it was not.
+  labeled the second copy "tool policy", which is the one thing it was not.
   For a child the difference between "your profile denies this tool" and "this
   tool needs an approval and a child has nobody to give one" is the difference
   between editing a policy and not spawning that way at all.
@@ -1241,7 +1322,7 @@ def exercise_a_non_string_task_is_refused_not_crashed():
   """
   tmp = tempfile.mkdtemp()
 
-  def _build(profile_name, model, backend):
+  def _build(profile_name, model, backend, turn=None):
     raise AssertionError("a non-string task still spawned a child")
 
   try:
@@ -1263,7 +1344,7 @@ def exercise_a_non_string_task_is_refused_not_crashed():
     ok, _ = _parent(tmp)
     register_run_subagent(
       ok.tools,
-      lambda profile_name, model, backend: _bundle(
+      lambda *args, **kwds: _bundle(
         [[TextDelta(text="SPAWNED"), TurnDone(stop_reason="end_turn")]]))
     assert ok.tools.invoke_builtin(
       "run_subagent", {"task": "  review this  "}, cancel=CancelToken(),
@@ -1349,7 +1430,9 @@ def exercise_an_unusable_turn_cap_is_refused_before_the_child_runs():
   refusal names the key so the profile's author can fix it.
 
   Whatever ``build_child`` opened is still RELEASED on the refusal -- a spawn
-  that never ran must not leak an agent or an MCP server subprocess.
+  that never ran must not leak an agent or an MCP server subprocess. The
+  release runs on a thread of the child's turn, so the counts are read once
+  that turn is drained.
   """
   tmp = tempfile.mkdtemp()
 
@@ -1369,15 +1452,17 @@ def exercise_an_unusable_turn_cap_is_refused_before_the_child_runs():
       bundle = _bundle(_script(), agent=agent, connections=[conn])
       if declared is not None:
         bundle.max_turns = declared
+      turn = Turn(parent.conv.meta.id)
       try:
         _run_child(parent, "task", bundle, CancelToken(), tool_use_id="t1",
-                   max_turns=caller)
+                   max_turns=caller, turn=turn)
       except Sorry as exc:
         assert "at least 1" in str(exc), str(exc)
         assert "max_turns" in str(exc), str(exc)
       else:
         raise AssertionError("cap declared=%r caller=%r was accepted"
                              % (declared, caller))
+      assert turn.wait_drained(5), "the release did not finish"
       assert agent.closed == 1, (declared, caller, agent.closed)
       assert conn.stopped == 1, (declared, caller, conn.stopped)
 
@@ -2058,7 +2143,8 @@ def exercise_the_child_releases_its_agent_and_its_servers():
 
   Release is deterministic and covers the FAILURE paths too: a crashed child
   raises past this point, and a release that only ran on the happy path would
-  leak exactly when things are going wrong.
+  leak exactly when things are going wrong. ``run_child`` does not wait for
+  it; the child's turn is drained once it is over.
   """
   tmp = tempfile.mkdtemp()
   try:
@@ -2066,10 +2152,12 @@ def exercise_the_child_releases_its_agent_and_its_servers():
     agent = _ClosableAgent([[TextDelta(text="done"),
                              TurnDone(stop_reason="end_turn")]])
     conns = [_FakeConnection("a"), _FakeConnection("b")]
+    turn = Turn(parent.conv.meta.id)
     record = _run_child(
       parent, "task", _bundle([], agent=agent, connections=conns),
-      CancelToken(), tool_use_id="t1", max_turns=5)
+      CancelToken(), tool_use_id="t1", max_turns=5, turn=turn)
     assert record.incomplete_reason == "", record.incomplete_reason
+    assert turn.wait_drained(5), "the release did not finish"
     assert agent.closed == 1, agent.closed
     assert [c.stopped for c in conns] == [1, 1], conns
 
@@ -2080,14 +2168,16 @@ def exercise_the_child_releases_its_agent_and_its_servers():
     crash_agent.close = lambda: setattr(crash_agent, "closed",
                                         crash_agent.closed + 1)
     crash_conns = [_FakeConnection("c")]
+    turn = Turn(parent.conv.meta.id)
     try:
       _run_child(parent, "task",
                  _bundle([], agent=crash_agent, connections=crash_conns),
-                 CancelToken(), tool_use_id="t2", max_turns=5)
+                 CancelToken(), tool_use_id="t2", max_turns=5, turn=turn)
     except RuntimeError:
       pass
     else:
       raise AssertionError("the crash stopped propagating")
+    assert turn.wait_drained(5), "the release did not finish"
     assert crash_agent.closed == 1, crash_agent.closed
     assert crash_conns[0].stopped == 1, crash_conns[0].stopped
 
@@ -2096,12 +2186,14 @@ def exercise_the_child_releases_its_agent_and_its_servers():
     ok_after = _FakeConnection("after")
     noisy = _ClosableAgent([[TextDelta(text="done"),
                              TurnDone(stop_reason="end_turn")]])
+    turn = Turn(parent.conv.meta.id)
     record = _run_child(
       parent, "task",
       _bundle([], agent=noisy,
               connections=[_UnstoppableConnection("bad"), ok_after]),
-      CancelToken(), tool_use_id="t3", max_turns=5)
+      CancelToken(), tool_use_id="t3", max_turns=5, turn=turn)
     assert record.final_text == "done", record.final_text
+    assert turn.wait_drained(5), "the release did not finish"
     assert ok_after.stopped == 1, ok_after.stopped
   finally:
     shutil.rmtree(tmp, ignore_errors=True)
@@ -2240,7 +2332,7 @@ def exercise_a_blank_task_is_refused_on_both_tool_paths():
     parent, storage = _parent(tmp)
     spawned = []
 
-    def _build(profile_name, model, backend):
+    def _build(profile_name, model, backend, turn=None):
       spawned.append(True)
       return _bundle([[TextDelta(text="SPAWNED"),
                        TurnDone(stop_reason="end_turn")]])
@@ -2316,6 +2408,8 @@ def exercise():
   exercise_a_crashed_child_keeps_its_transcript()
   exercise_the_child_transcript_names_who_wrote_it()
   exercise_a_child_image_lands_under_the_parent_conversation()
+  exercise_a_child_goes_on_without_an_image_that_cannot_be_stored()
+  exercise_a_log_that_cannot_be_written_costs_no_childs_report()
   exercise_the_final_text_walk_back_is_bounded()
   exercise_a_provider_executed_tool_is_a_measurement()
   exercise_a_late_provider_failure_is_not_a_turn_cap()
