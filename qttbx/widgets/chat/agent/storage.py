@@ -43,12 +43,24 @@ Ownership of a conversation is a *lease*. The ``.open`` marker names a
 process, so it cannot tell two owners in one process apart; a table for the
 whole process holds at most one live lease for each conversation, whichever
 storage object asked. ``acquire_lease`` hands one out with the marker, and
-``release_lease`` takes back exactly the lease it is given. A save, which is
-what writes ``messages.json`` and ``meta.json``, is made only for the holder of
-the live lease, and not while another live process holds the marker. The other
-writes to a conversation's directory present no lease and are not checked: an
-attachment, a sub-agent record, ``delete``, and the files that other modules
-keep there, such as the job history.
+``release_lease`` takes back exactly the lease it is given.
+
+Whatever takes the place of something in a conversation's directory presents
+the lease. It is done only for the holder of the live one, and not while
+another live process holds the marker, or while the lease is behind:
+
+- A save, which is what writes ``messages.json`` and ``meta.json``.
+- A write of a file that another module keeps there, such as the job history.
+  Its writer knows nothing of leases. The conversation's owner gives it a
+  ``Holder``, and it writes through that.
+- ``delete``. Its holder presents the lease. For anybody else it takes one for
+  as long as the removal lasts, whatever was saved meanwhile.
+
+Two writes present no lease and are not checked, an attachment and a sub-agent
+record. Each is a file of its own, written once under a name that its content
+or its id gives it, so it takes the place of nothing. A turn writes them, and a
+turn that is over writes none. A window writes attachments as well: the images
+of a message, before its turn begins, and one of a reply as it is shown.
 
 A live lease can be without its marker: the marker could not be written, or an
 Unlock has cleared it. Each save under such a lease first tries to publish it.
@@ -66,6 +78,8 @@ behind when it was taken keeps its marker, since its owner loads the
 conversation next. One rule goes before these: while a save of ours is inside
 its replaces, the marker is published, or kept, whatever is found on disk. Who
 came in then would have their save written over when the replace goes through.
+While another file is written for the holder, a marker that is there is kept in
+the same way, and none is published.
 
 A conversation with no marker can be deleted by another process while a lease
 here is live. A poll does not make its directory again to put a marker there. A
@@ -83,8 +97,8 @@ Lock          One for each  Covers
                             ``index.json`` that follows it. A delete: the
                             removal of the directory with the scan and
                             write that take it out of the index.
-*order lock*  process       The numbers, the stamps and the leases, and the
-                            tables of locks.
+*order lock*  process       The numbers, the stamps, the leases and what is
+                            being written under them, and the tables of locks.
 ============= ============  =============================================
 
 The first three are held across file I/O, the last never:
@@ -97,11 +111,14 @@ The first three are held across file I/O, the last never:
 
 A marker is published under none of the four, and the stamps are looked at
 for it before and after. A lease that is given back meanwhile leaves the removal
-to whoever is publishing it.
+to whoever is publishing it. What a ``Holder`` writes is written under none of
+them either, and a lease that is given back meanwhile leaves the removal to
+that write.
 
 No two of the first three are ever held together: a save gives the write lock
 back before it brings the index up to date, and before it removes a marker that
-a release left to it. The write lock or the index lock may be held when the
+a release left to it. A delete takes its lease before the index lock, and gives
+it back after. The write lock or the index lock may be held when the
 order lock is taken, and nothing is taken under that. So a replace of a
 conversation's files that stalls holds up the later saves of that conversation
 only, and closing a turn or releasing a lease waits for no replace. One of
@@ -381,7 +398,7 @@ class ConversationStorage:
       entry.issued += 1
       return entry.issued
 
-  def close_snapshot(self, conv_id):
+  def close_snapshot(self, conv_id, lease):
     """Reserve the number of a closed turn's frozen snapshot and raise the
     floor to it.
 
@@ -389,18 +406,31 @@ class ConversationStorage:
     already past its check. Takes the order lock only and touches no file, so
     closing a turn never waits for the filesystem.
 
+    Only the holder of the conversation raises its floor. A turn that was left
+    behind can close when the conversation has gone to the next owner in this
+    process, and a save of that one may have its number already.
+
+    Parameters
+    ----------
+    conv_id : str
+    lease : Lease or None
+        That of the turn.
+
     Returns
     -------
     int or None
-        ``None`` when this storage has not resolved its directory yet, which
-        would take a filesystem call: nothing is reserved, and the commit
-        that follows is numbered when it is made.
+        ``None`` if nothing was reserved: ``lease`` is not the conversation's
+        live one, or this storage has not resolved its directory yet, which
+        would take a filesystem call. The commit that follows is numbered when
+        it is made, and in the first case refused for its lease.
     """
     key = self._order_key(conv_id, resolve=False)
     if key is None:
       return None
     entry = _order_for(key)
     with _order_lock:
+      if lease is None or entry.lease is not lease:
+        return None
       entry.issued += 1
       entry.floor = entry.issued
       return entry.issued
@@ -616,7 +646,7 @@ class ConversationStorage:
                   "rebuilds it" % e)
     return SAVE_WRITTEN
 
-  def delete(self, conv_id):
+  def delete(self, conv_id, lease=None):
     """Delete a conversation's on-disk directory, then reindex.
 
     Removes the conversation's directory (its ``meta.json`` /
@@ -624,18 +654,38 @@ class ConversationStorage:
     from ``list_conversations``, then rewrites the index from the remaining
     on-disk conversations.
 
+    Without ``lease`` this takes the conversation's lease for itself and gives
+    it back at the end, also if the removal fails; one that somebody has is not
+    deleted. With ``lease`` its holder deletes it, if it may write it (see
+    ``write_refusal``). That lease stays live, to be given back as ever; the
+    marker has gone with the directory. If it is given back while the directory
+    is being removed, nobody else in this process is let in before that is over.
+
+    The marker is removed after everything else, and then the directory. So
+    another process that asks for the conversation is refused as long as a file
+    of it is there, unless no marker could be written or an **Unlock** took it
+    away. One that asks between the marker and the directory finds nothing of
+    the conversation, and can make the removal of the directory fail. If the
+    removal fails on its way, what was removed by then is gone.
+
     Parameters
     ----------
     conv_id : str
         Identifier of the conversation to delete.
+    lease : Lease, optional
+        The caller's lease on the conversation, if it has it.
 
     Raises
     ------
     libtbx.utils.Sorry
         If ``conv_id`` is unsafe as a path segment, or no such conversation
-        exists (matching ``load``'s not-found contract).
+        exists (matching ``load``'s not-found contract), before any lease is
+        asked for. If the conversation is not the caller's to delete: the
+        message says whether it is open in another phenix.agent or in use in
+        this one, or why ``lease`` does not do. Nothing is removed then.
+    OSError
+        If the directory could not be removed, or the index not be written.
     """
-    import shutil
     from libtbx.utils import Sorry
     # A child transcript is part of its parent's record, not a conversation of
     # its own: deleting it here would strip evidence out of a conversation the
@@ -650,7 +700,7 @@ class ConversationStorage:
     conv_dir = self._conv_dir(conv_id)
     if not conv_dir.exists():
       raise Sorry("Conversation not found: %s" % conv_id)
-    # Defense in depth before a destructive rmtree: confirm the resolved
+    # Defense in depth before a destructive removal: confirm the resolved
     # target really sits directly under this project's conversations dir
     # (a conv id that resolves elsewhere -- e.g. through a symlink -- is
     # refused rather than followed).
@@ -658,9 +708,40 @@ class ConversationStorage:
     resolved = conv_dir.resolve()
     if conv_root not in resolved.parents:
       raise Sorry("Refusing to delete outside the chat root: %s" % conv_id)
-    with self._index_lock():
-      shutil.rmtree(resolved)
-      self._refresh_index()
+
+    def remove():
+      with self._index_lock():
+        _remove_directory(resolved)
+        self._refresh_index()
+
+    if lease is None:
+      _status, taken = self.acquire_lease(conv_id)
+      if taken is None:
+        raise Sorry("Conversation '%s' was not deleted: %s."
+                    % (conv_id, self._who_has(conv_id)))
+      try:
+        remove()
+      finally:
+        self.release_lease(taken)
+      return
+    entry, refusal = self._look(conv_id, lease, begins=True)
+    if refusal is not None:
+      raise Sorry("Conversation '%s' was not deleted: %s."
+                  % (conv_id, refusal[1].reason))
+    self._make(entry, conv_id, remove)
+
+  def _who_has(self, conv_id):
+    """Who keeps a conversation from being taken, for the user: asked when
+    ``acquire_lease`` has just said that it is held."""
+    entry = _order_for(self._order_key(conv_id))
+    with _order_lock:
+      here = entry.lease is not None or entry.claim is not None
+    if here:
+      return "it is in use in this phenix.agent"
+    if _marker_state(self._lock_path(conv_id)) == _MARKER_UNREADABLE:
+      return ("its lock file (.open) cannot be read, so another phenix.agent "
+              "may have it open")
+    return "it is open in another phenix.agent"
 
   # ---- attachments ---------------------------------------------------------
 
@@ -742,7 +823,7 @@ class ConversationStorage:
     sub_dir = self._conv_dir(conv_id) / "subagents"
     sub_dir.mkdir(parents=True, exist_ok=True)
     path = sub_dir / ("%s.json" % _safe_segment(record.sub_id, "subagent"))
-    _atomic_write_json(path, _subagent_to_dict(record))
+    atomic_write_json(path, _subagent_to_dict(record))
     self._refresh_index()
 
   def load_subagent(self, conv_id, sub_id):
@@ -830,12 +911,15 @@ class ConversationStorage:
   def release_lease(self, lease):
     """Give a lease back: revoke it, then remove its marker.
 
-    The lease is revoked first, so no write by that owner can begin, and the
+    The lease is revoked first, so nothing that presents it can begin any more:
+    no save, no write through a ``Holder`` that goes by it, no ``delete``. The
     floor goes above every number issued under it. The marker is removed
-    next -- unless a write of the conversation is in progress, or an attempt
-    to publish this very marker, in which case its removal is handed to that.
-    Until the marker is gone nobody else, in this process or another, is let
-    in.
+    next -- unless one of those is in progress, or an attempt to publish this
+    very marker, in which case its removal is handed to whichever of them is
+    over last. This waits for none of them. Until the marker is gone nobody
+    else, in this process or another, is let in. If the lease has no marker
+    nobody else in this process is until all of them are over: one that loads
+    the conversation earlier would save it over what they write.
 
     A lease that is no longer the conversation's (an older one, presented by
     a release that runs late) releases nothing, so it cannot remove the
@@ -851,9 +935,12 @@ class ConversationStorage:
         entry.lease = None
         lease.revoked = True
         entry.floor = max(entry.floor, entry.issued + 1)
-        if lease.has_marker or entry.publishing:
+        # With no marker as well, nobody else of this process comes in before
+        # what is in progress is over: a load waits for no lock, and what it
+        # returns would be saved over what lands after it.
+        if lease.has_marker or entry.in_progress():
           entry.claim = "releasing"
-          if entry.writing or entry.publishing:
+          if entry.in_progress():
             entry.marker_due = True
           else:
             drop_now = True
@@ -898,8 +985,7 @@ class ConversationStorage:
     if lease is None or lease.revoked:
       return LOCK_HELD
     state = _marker_state(self._lock_path(lease.conv_id))
-    if state == _MARKER_UNREADABLE or (
-        state == _MARKER_OURS and lease.has_marker and not lease._on_trial):
+    if _tells_nothing_new(lease, state):
       if lease._compare_due:
         self._compare_with_disk(_order_for(lease._key), lease)
       return LOCK_ACQUIRED
@@ -940,6 +1026,195 @@ class ConversationStorage:
       return True
     _status, unwritable = self._restore_marker(lease)
     return not unwritable
+
+  def write_refusal(self, lease):
+    """Whether a write to a conversation's directory may be made for the holder
+    of ``lease`` now.
+
+    Asked without writing: by whoever has something to leave out, or to say, if
+    the conversation is not theirs to write any more. The answer can be out of
+    date as soon as it is given. To write, use ``write_under`` or a ``Holder``,
+    which ask by themselves.
+
+    This reads the marker. It compares the transcript on disk with the one this
+    process holds only if another process can have saved it: if the marker is
+    not ours or not settled, or the last comparison could not be made, and it is
+    not known already that the lease is behind. What it finds is noted in
+    ``lease.behind``, as by a poll. It puts no marker there, makes no directory,
+    removes nothing and logs nothing, and holds up no save. Any thread can call
+    it, also while the lease is given back.
+
+    The reasons are those of a save, and the answer is mostly the one that a
+    save would get, but not always, since each save makes the comparison and
+    clears ``behind`` by it:
+
+    - Under our own settled marker this allows a write. A save is refused if
+      another process's replace, which had stalled, went through meanwhile.
+    - A lease that is known to be behind is refused here until the conversation
+      is loaded. A save goes through if what the other process saved has been
+      deleted since; after that this allows a write again.
+    - A save can also be refused for its number, which is no matter of this.
+
+    Parameters
+    ----------
+    lease : Lease or None
+
+    Returns
+    -------
+    SaveRefused or None
+        ``None`` if it may. Otherwise ``reason`` says why not, in the words of a
+        refused save: there is no lease, or it is no longer the conversation's;
+        another live process holds the marker, or it cannot be read; another
+        process saved the conversation since it was loaded here
+        (``Lease.behind``), or the files cannot be read to tell. That the
+        directory cannot be written is no reason: the writer finds that out.
+    """
+    if lease is None:
+      return _no_lease(None)[1]
+    _entry, refusal = self._look(lease.conv_id, lease)
+    return None if refusal is None else refusal[1]
+
+  def write_under(self, lease, what, write):
+    """Make one write to a conversation's directory for the holder of ``lease``,
+    if the lease allows it. For every file but the transcript, which
+    ``save_snapshot`` writes, and for a removal of one as well.
+
+    A writer that can outlive its owner uses a ``Holder``, which the owner makes
+    for it, so that it cannot come to present the lease of the next one.
+
+    While ``write()`` runs, our marker stays. A ``release_lease`` that comes
+    meanwhile revokes the lease at once, and leaves the removal of the marker to
+    this, which makes it when ``write()`` is over; until then nobody else gets
+    the conversation. Another process can come in all the same by an **Unlock**,
+    or if there was no marker.
+
+    Nothing closes the moment between the look and the write: another process
+    that takes the conversation just then has its file written over.
+
+    Two writes under one lease can run at once, and be over in any order:
+    nothing here puts them in one. Whoever replaces a file as a whole from what
+    it has in memory keeps its own writes of it in order, from the look at the
+    memory to the replace, also where two objects write one file.
+
+    A write is allowed in a conversation that was deleted, by its holder or, if
+    it had no marker, by another process: nobody has it, and nothing of it is on
+    disk. So a directory that is not there can mean that. ``write`` finds this
+    out, and its caller decides: if it makes the directory, that is there again
+    with nothing but this file in it, and stays when the lease is given back.
+
+    Parameters
+    ----------
+    lease : Lease or None
+    what : str
+        What is written, for the log: ``"the job history"``.
+    write : callable
+        ``write()`` makes the write. It is called once, on this thread and under
+        no lock of storage, or not at all. Use ``atomic_write_json`` for a file
+        that is replaced as a whole.
+
+    Returns
+    -------
+    str
+        ``SAVE_WRITTEN``, or a ``SaveRefused``, whose ``reason`` is that of
+        ``write_refusal``: ``write`` was not called, and the log has a line that
+        says what was not written and why.
+
+    Raises
+    ------
+    BaseException
+        Whatever ``write()`` raises.
+    """
+    return self._write_under(
+      None if lease is None else lease.conv_id, lease, what, write)
+
+  def holder(self, conv_id, lease_of):
+    """What the owner of a conversation hands to a writer of another file in
+    its directory (see ``Holder``).
+
+    Parameters
+    ----------
+    conv_id : str
+    lease_of : callable or None
+        ``lease_of()`` returns the lease that the owner has for the conversation
+        now, or ``None``. It is asked once here, and then at each look and each
+        write until it has shown a live one; on the thread of whoever makes
+        that, so it takes no lock and waits for nothing. Make the holder once
+        the lease is there. If the writer has to have it earlier, call its
+        ``refusal()`` once when the lease is there: one that was not asked under
+        this lease goes by the next one. ``None`` for a writer that is made for
+        nobody: it is refused every write.
+
+    Returns
+    -------
+    Holder
+    """
+    return Holder(self, conv_id, lease_of)
+
+  def _look(self, conv_id, lease, begins=False):
+    """Decide whether a write to the directory of ``conv_id`` may be made for
+    the holder of ``lease`` now (see ``write_refusal``).
+
+    Parameters
+    ----------
+    conv_id : str or None
+        ``None`` with no lease, if it is not known.
+    lease : Lease or None
+    begins : bool, optional
+        Count a write that is allowed as begun, in one step with the decision.
+        The caller makes it with ``_make``, which counts it as over.
+
+    Returns
+    -------
+    entry : _ConversationOrder or None
+        ``None`` with no lease.
+    refusal : tuple or None
+        As ``_refusal``.
+    """
+    if lease is None:
+      return None, _no_lease(None)
+    entry = _order_for(self._order_key(conv_id))
+    with _order_lock:
+      if entry.lease is not lease:       # nothing on disk changes that
+        return entry, _no_lease(lease)
+    marker = _marker_state(self._lock_path(conv_id))
+    with _order_lock:
+      # Asked after the marker was read. If a poll or a save was just putting it
+      # there, it is ours and says nothing yet: they have to compare once more.
+      known = not lease._compare_due and (lease.behind or (
+        not entry.publishing and _tells_nothing_new(lease, marker)))
+      behind = lease.behind
+    if not known:
+      behind = self._compare_beside_others(entry, lease)
+    with _order_lock:
+      refusal = _refusal(entry, lease, marker, behind)
+      if refusal is None and begins:
+        entry.other_writes += 1
+    return entry, refusal
+
+  def _write_under(self, conv_id, lease, what, write):
+    """``write_under``, for a caller that knows the conversation also if it has
+    no lease."""
+    entry, refusal = self._look(conv_id, lease, begins=True)
+    if refusal is not None:
+      logged, answer = refusal
+      self._say("storage: a write of %s%s %s; nothing was written" % (
+        what, "" if conv_id is None else " of conversation %s" % conv_id,
+        logged))
+      return answer
+    self._make(entry, conv_id, write)
+    return SAVE_WRITTEN
+
+  def _make(self, entry, conv_id, write):
+    """Make a write that ``_look`` has allowed and counted as begun. If the
+    lease was given back meanwhile, this removes the marker after it."""
+    try:
+      write()
+    finally:
+      with _order_lock:
+        entry.other_writes -= 1
+        marker_due = _take_marker_due(entry)
+      if marker_due:
+        self._drop_marker(entry, conv_id)
 
   def first_save(self, conversation):
     """Take the lease of a new conversation and save it, in that order.
@@ -1024,14 +1299,15 @@ class ConversationStorage:
       entry.publishing += 1
     status, unwritable = LOCK_UNAVAILABLE, None
     try:
-      if lease._compare_due or not lease.behind:   # else it is known
-        self._compare_with_disk(entry, lease)
+      behind = lease.behind
+      if lease._compare_due or not behind:         # else it is known
+        behind = self._compare_with_disk(entry, lease)
       status, unwritable = self._take_marker(lease.conv_id)
       ours = status == LOCK_ACQUIRED and not unwritable
       if ours:
-        self._compare_with_disk(entry, lease)
+        behind = self._compare_with_disk(entry, lease)
       if ours or lease._on_trial:
-        if self._settle_marker(entry, lease) and ours:
+        if self._settle_marker(entry, lease, behind) and ours:
           status = _LOCK_WITHHELD
     finally:
       with _order_lock:
@@ -1049,7 +1325,7 @@ class ConversationStorage:
         self._drop_marker(entry, lease.conv_id)
     return status, unwritable
 
-  def _settle_marker(self, entry, lease):
+  def _settle_marker(self, entry, lease, behind):
     """Decide about a marker on trial: one of ours that is on disk, or was,
     while it was not known that ``lease`` may have it, or when a save found
     that it may not.
@@ -1061,10 +1337,25 @@ class ConversationStorage:
     While a save of ours is inside its replaces the marker is ours to hold,
     whatever was found on disk: another process that is let in then would have
     its save written over when they go through. So it stays here, and
-    ``_take_marker`` puts it back if it is gone.
+    ``_take_marker`` puts it back if it is gone. It stays as well while another
+    file is written for the holder, which was allowed before this was found.
 
     The next attempt decides again, as it does if the marker could not be
     removed.
+
+    Parameters
+    ----------
+    entry : _ConversationOrder
+    lease : Lease
+    behind : bool or None
+        What this attempt found out last, as ``_compare_with_disk`` answers. It
+        does not go by ``lease.behind`` alone: a comparison of another thread
+        that read the files earlier, and is over later, can have cleared that.
+        But if that is set, another thread has found since what this attempt
+        did not, and the lease is behind all the same. With ``None``, and while
+        another look is owed since a save or a load of ours may have put the
+        answer out of date, ``lease.behind`` alone counts, and the marker stays
+        on trial.
 
     Returns
     -------
@@ -1072,8 +1363,10 @@ class ConversationStorage:
         Whether the marker was taken back.
     """
     with _order_lock:
-      take_back = lease.behind and not entry.writing
-      lease._on_trial = lease.behind or lease._compare_due
+      unsure = behind is None or lease._compare_due
+      behind = lease.behind if unsure else behind or lease.behind
+      take_back = behind and not (entry.writing or entry.other_writes)
+      lease._on_trial = behind or unsure
     if not take_back or not self._remove_our_marker(lease.conv_id):
       return False
     with _order_lock:
@@ -1149,6 +1442,21 @@ class ConversationStorage:
         entry.writing > 0 or entry.ended != ended or crossed)
     return behind
 
+  def _compare_beside_others(self, entry, lease):
+    """``_compare_with_disk`` for a look that goes by the answer and, unlike a
+    save, has no lock that keeps a save or a load of ours from crossing it.
+
+    One that replaces the messages, or loads them, while the files are read
+    makes an answer of "another transcript" out of date. It is then not noted
+    in ``lease.behind``, and the files are read once more. If that is crossed as
+    well, what the other one found counts.
+    """
+    for _ in range(2):
+      behind = self._compare_with_disk(entry, lease)
+      if not behind or lease.behind:
+        return behind
+    return lease.behind
+
   def _note_loaded(self, entry, stamp, own_writes, raised):
     """A load that began when ``entry.own_writes`` was ``own_writes``, and
     ``entry.raised`` held the stamps ``raised``, returns the snapshot with this
@@ -1174,10 +1482,10 @@ class ConversationStorage:
 
   def _refuse_save(self, conv_id, refusal):
     """Log a refusal, one of ``_refusal``'s, and return it to the writer."""
-    logged, reason = refusal
+    logged, answer = refusal
     self._say("storage: a save of conversation %s %s; nothing was written"
               % (conv_id, logged))
-    return SaveRefused(reason)
+    return answer
 
   def _drop_marker(self, entry, conv_id):
     """Remove our marker for a released lease and let the next owner in."""
@@ -1435,7 +1743,10 @@ class ConversationStorage:
     still alive goes on saving, and puts its marker back with its next save, a
     window with its next poll. If another process takes the conversation before
     that, that one is the writer and the former holder's saves are refused (see
-    ``save_snapshot``). The former holder can get the conversation back when
+    ``save_snapshot``), and with them its other writes, such as that of the job
+    history (see ``write_under``). One that it has begun by then is carried out,
+    as is a sub-agent record or an attachment of a turn that still runs there.
+    The former holder can get the conversation back when
     the other has gone. If the other saved it, the former holder cannot save
     until it has loaded the conversation again (``Lease.behind``): what it
     adds before that does not reach the disk, and it puts no marker back that
@@ -1629,7 +1940,7 @@ class ConversationStorage:
       names = set(os.listdir(str(self.root / "conversations")))
     except OSError:
       names = set()
-    _atomic_write_json(self.root / "index.json", {
+    atomic_write_json(self.root / "index.json", {
       "schema_version": _SCHEMA_VERSION,
       "views_generation": _VIEWS_GENERATION,
       "conversations": [_meta_to_dict(m) for m in metas],
@@ -1727,7 +2038,7 @@ class Lease:
       before that shows, so ask ``ConversationStorage.can_write`` before a save
       is left out for this.
   revoked : bool
-      Set by ``release_lease``. A revoked lease writes nothing.
+      Set by ``release_lease``. Nothing is written for a revoked lease.
   behind : bool
       The transcript on disk is not the one this process last loaded or saved:
       another process saved the conversation since, or this one never loaded
@@ -1735,14 +2046,15 @@ class Lease:
       its own, unless the conversation was loaded since it raised. Nothing is
       written while the lease is behind, so that an older transcript cannot
       replace a newer one. This is the notice of it, for a holder to look at.
-      It is brought up to date by ``acquire_lease``, by ``defend_lease`` when it
-      finds the marker gone or the last comparison could not be made, and by
-      every save, also one on a worker's thread; each save decides by its own
-      comparison. A lease that is behind and has no marker on disk gets none,
-      except while a save of this process is inside its replaces. When that
-      save has replaced the messages the lease is not behind: it was found so
-      before. One ``ConversationStorage.load`` of the conversation clears it,
-      whatever is on disk; the caller goes on with what that returns.
+      It is brought up to date by ``acquire_lease``, by ``defend_lease`` and
+      the look before another write (``write_refusal``) when they find the
+      marker gone or the last comparison could not be made, and by every save,
+      also one on a worker's thread; each save decides by its own comparison. A
+      lease that is behind and has no marker on disk gets none, except while a
+      save of this process is inside its replaces. When that save has replaced
+      the messages the lease is not behind: it was found so before. One
+      ``ConversationStorage.load`` of the conversation clears it, whatever is on
+      disk; the caller goes on with what that returns.
   """
 
   def __init__(self, conv_id, key, has_marker, unwritable):
@@ -1761,6 +2073,91 @@ class Lease:
     self._loads_next = False           # it was behind when it was taken, and
                                        # nothing was loaded or saved since; a
                                        # refused save leaves its marker alone
+
+
+class Holder:
+  """What the owner of a conversation hands to whoever writes another file in
+  its directory, such as the job history: the right to write it, for as long as
+  that owner has the conversation.
+
+  Made by ``ConversationStorage.holder``. The writer keeps it, and makes every
+  write through it, on any thread. It need not know who owns the conversation,
+  or whether anybody does: a write that may not be made is not made, and the
+  writer is told.
+
+  It goes by one lease, the first live one of its conversation that its owner
+  has shown it. The owner is asked as the holder is made, and after that at each
+  look and each write until it has shown one. When that lease is given back
+  every write is refused, for good: also if the same owner takes the
+  conversation again, for what the writer knows is from before. So whoever takes
+  a conversation gives its writers new holders. Before the owner has shown a
+  lease every write is refused as well. A lease of another conversation, and one
+  that was given back already, count as none.
+
+  A holder that is made before its owner has a lease, and is not asked for as
+  long as the owner has it, has not been shown that one. It goes by the next
+  lease of the conversation that it is shown, and so writes for the next owner
+  what its writer knows from before. Make it once the lease is there, or ask
+  ``refusal()`` once when it is.
+
+  Attributes
+  ----------
+  conv_id : str
+  """
+
+  def __init__(self, storage, conv_id, lease_of):
+    self.conv_id = conv_id
+    self._storage = storage
+    self._lease_of = lease_of
+    self._lease = None
+    self._its_lease()
+
+  def write(self, what, write):
+    """Make one write for the owner, or refuse it; see
+    ``ConversationStorage.write_under``, also for a directory that is not there.
+    Two writes can run at once, and be over in any order, through one holder or
+    through two: a writer that replaces its file as a whole keeps its own in
+    order.
+
+    Parameters
+    ----------
+    what : str
+        What is written, for the log: ``"the job history"``.
+    write : callable
+        ``write()`` makes the write. It is called once, on this thread, or not
+        at all.
+
+    Returns
+    -------
+    str
+        ``SAVE_WRITTEN``, or a ``SaveRefused`` with the ``reason``. The log has
+        a line for each refusal.
+
+    Raises
+    ------
+    BaseException
+        Whatever ``write()`` raises.
+    """
+    return self._storage._write_under(
+      self.conv_id, self._its_lease(), what, write)
+
+  def refusal(self):
+    """Whether a write would be refused now: ``None``, or the ``SaveRefused``
+    that it would get. See ``ConversationStorage.write_refusal``. Like a write,
+    this has the owner show its lease, if it has shown none so far."""
+    return self._storage.write_refusal(self._its_lease())
+
+  def _its_lease(self):
+    """The lease this goes by, or ``None`` as long as it was shown none."""
+    if self._lease is None and self._lease_of is not None:
+      shown = self._lease_of()
+      if shown is not None \
+         and shown._key == self._storage._order_key(self.conv_id):
+        with _order_lock:
+          # Another thread can have been shown one meanwhile.
+          if self._lease is None and not shown.revoked:
+            self._lease = shown
+    return self._lease
 
 
 #: How many of the last saves whose replace raised are remembered as ours. On a
@@ -1798,10 +2195,18 @@ class _ConversationOrder:
     self.claim = None                  # "acquiring" / "releasing": nobody else
     self.writing = 0                   # saves between their check and the end
     self.ended = 0                     # saves that have come to that end
+    self.other_writes = 0              # writes of other files, and a removal
+                                       # by the holder, that are being made
     self.publishing = 0                # attempts at the live lease's marker
     self.marker_due = False            # a release left the marker to the last
-                                       # of those two
+                                       # that is ``in_progress``
     self.marker_fault = None           # how the last attempt failed, if it did
+
+  def in_progress(self):
+    """Whether anything is being made that a lease was presented for, or an
+    attempt at its marker: the marker stays until that is over. Under the order
+    lock."""
+    return bool(self.writing or self.other_writes or self.publishing)
 
   def is_ours(self, on_disk):
     """Whether the transcript with this ``_Stamp`` is the one this process
@@ -1846,12 +2251,21 @@ def _order_for(key):
 
 def _take_marker_due(entry):
   """Whether the marker that a release left is the caller's to remove, now that
-  its save or its attempt at the marker has ended. Under the order lock; it is
-  asked once and answered once."""
-  due = entry.marker_due and not entry.writing and not entry.publishing
+  its save, its write of another file or its attempt at the marker has ended.
+  Under the order lock; it is asked once and answered once."""
+  due = entry.marker_due and not entry.in_progress()
   if due:
     entry.marker_due = False
   return due
+
+
+def _tells_nothing_new(lease, marker):
+  """Whether what is known of a live lease, and of the transcript on disk,
+  stands as far as the conversation's marker goes, which was just found to be
+  ``marker``: it is ours and may stay, so nobody else has had the conversation;
+  or it cannot be read, which says nothing."""
+  return marker == _MARKER_UNREADABLE or (
+    marker == _MARKER_OURS and lease.has_marker and not lease._on_trial)
 
 
 class _OnlyTheMarker(OSError):
@@ -1860,8 +2274,8 @@ class _OnlyTheMarker(OSError):
 
 
 class SaveRefused(str):
-  """``SAVE_REFUSED`` as ``save_snapshot`` returns it: equal to the constant,
-  and it says why.
+  """``SAVE_REFUSED`` as ``save_snapshot`` and ``write_under`` return it, and
+  ``write_refusal``: equal to the constant, and it says why.
 
   Attributes
   ----------
@@ -1869,11 +2283,20 @@ class SaveRefused(str):
       Why nothing was written, for the user. To follow "not saved: ", so with
       no capital and no full stop. What to do about it depends on the program
       that reads it, and is not said.
+  passing : bool
+      Whether it says nothing of who has the conversation: the marker, or the
+      files, could not be read to tell. That can be over the next moment, as
+      with any fault of a disk, so the same write may be tried again soon. Any
+      other refusal stays until somebody does something: whoever has the
+      conversation leaves, or it is loaded again. So does one for a marker that
+      cannot be read if the lease is known to be ``behind``. ``_refusal``
+      decides it.
   """
 
-  def __new__(cls, reason):
+  def __new__(cls, reason, passing=False):
     self = super().__new__(cls, SAVE_REFUSED)
     self.reason = reason
+    self.passing = passing
     return self
 
 
@@ -1888,20 +2311,23 @@ _ENDED_LATER = ("another turn of the conversation ended after this one, and is "
 
 
 def _no_lease(lease):
-  """Why a save with no live lease on the conversation is refused; see
-  ``_refusal``."""
+  """Why a save, or another write, with no live lease on the conversation is
+  refused; see ``_refusal``."""
   if lease is None:
     return ("presented no lease",
-            "this session does not hold the conversation")
+            SaveRefused("this session does not hold the conversation"))
   return ("presented a lease that is no longer the conversation's",
-          "this session no longer holds the conversation")
+          SaveRefused("this session no longer holds the conversation"))
 
 
 def _refusal(entry, lease, marker, behind):
-  """Why a save that presents ``lease`` may not be made, or ``None``.
+  """Why a save that presents ``lease`` may not be made, or another write to the
+  conversation's directory, or ``None``. Under the order lock.
 
-  Returns two texts: what the log says of the save, and the ``reason`` of
-  ``SaveRefused``.
+  Returns what the log says of the save or the write, and the ``SaveRefused``
+  that the writer gets. This is where it is decided whether that is a passing
+  one (``SaveRefused.passing``): exactly if the marker, or the files, cannot be
+  read, and it is not known that the lease is behind.
 
   Parameters
   ----------
@@ -1910,27 +2336,32 @@ def _refusal(entry, lease, marker, behind):
   marker : str
       What ``_marker_state`` said of the conversation's marker just now.
   behind : bool or None
-      What ``_compare_with_disk`` answered to this save before that.
+      What ``_compare_with_disk`` answered to this save before that, or to the
+      look of another write after it. ``lease.behind`` for a look that had no
+      need to compare.
   """
   if entry.lease is not lease:
     return _no_lease(lease)
   if marker == _MARKER_LIVE:
     return ("came while another live process holds the conversation",
-            "%s, and still has it open" % _SAVED_ELSEWHERE if behind else
-            "the conversation is open in another phenix.agent, and only that "
-            "one can save it")
+            SaveRefused(
+              "%s, and still has it open" % _SAVED_ELSEWHERE if behind else
+              "the conversation is open in another phenix.agent, and only that "
+              "one can save it"))
   if marker in _HELD_STATES:
     return ("came while the conversation's marker cannot be read",
-            "the conversation's lock file (.open) cannot be read, so another "
-            "phenix.agent may have it open")
+            SaveRefused(
+              "the conversation's lock file (.open) cannot be read, so another "
+              "phenix.agent may have it open", passing=not behind))
   if behind is None:
     return ("came while the conversation's files cannot be read, and another "
             "process may have saved it",
-            "the conversation's files cannot be read, so another phenix.agent "
-            "may have saved it")
+            SaveRefused(
+              "the conversation's files cannot be read, so another "
+              "phenix.agent may have saved it", passing=True))
   if behind:
     return ("came after another process saved the conversation, which has to "
-            "be loaded again first", _SAVED_ELSEWHERE)
+            "be loaded again first", SaveRefused(_SAVED_ELSEWHERE))
   return None
 
 
@@ -2259,7 +2690,8 @@ _LOCK_WITHHELD = "withheld"
 # The log's words for a marker that could not be written (_log_marker_fault).
 _NOT_PUBLISHED = "could not publish open marker for %s (%s)"
 
-# What became of one save. WRITTEN: both files were replaced. SUPERSEDED:
+# What became of one save, or of a write of another file (WRITTEN or REFUSED).
+# WRITTEN: both files were replaced, or the write was made. SUPERSEDED:
 # nothing was written, and nothing is lost, because a snapshot at least as new
 # is on disk. REFUSED: nothing was written, for want of the right to write --
 # the writer holds no live lease on the conversation, another live process
@@ -2318,6 +2750,24 @@ def _unlink_quietly(path):
     os.unlink(str(path))
   except OSError:
     pass
+
+
+def _remove_directory(path):
+  """Remove a conversation's directory with what is in it, its marker last: as
+  long as that is there, no other process opens what is left. A file that is
+  gone when its turn comes is no error."""
+  import shutil
+  with os.scandir(str(path)) as found:
+    entries = [entry for entry in found if entry.name != ".open"]
+  for entry in entries:
+    if entry.is_dir(follow_symlinks=False):
+      shutil.rmtree(entry.path)
+    else:
+      try:
+        os.unlink(entry.path)
+      except FileNotFoundError:
+        pass
+  shutil.rmtree(path)                  # the marker, and what came meanwhile
 
 
 def _unique_tmp(p, infix=""):
@@ -2564,8 +3014,33 @@ def _atomic_write(path, mode, write_fn):
       _unlink_quietly(tmp)
 
 
-def _atomic_write_json(path, obj):
-  _atomic_write(path, "w",
+def atomic_write_json(path, obj):
+  """Write ``obj`` as the JSON file ``path``, in one piece: whoever reads it
+  gets the old file or the new one. As storage writes its own files, and for
+  the files that other modules keep beside them.
+
+  The new file is written beside the old one, under a name of its own, and then
+  takes its place; on Windows that waits a moment for a reader to be done. Its
+  owner alone can read and write it, where the platform has such modes. If this
+  raises, nothing is left beside the file, and that is the old one; but a server
+  on the network can have made a replace that it reports as failed, and the file
+  is the new one then. Nothing here asks who may write: see ``Holder``.
+
+  Parameters
+  ----------
+  path : str or pathlib.Path
+      In a directory that exists.
+  obj : object
+      What ``json`` can write. A ``datetime`` is written in ISO format.
+
+  Raises
+  ------
+  OSError
+      If the file could not be written or replaced.
+  TypeError
+      If ``obj`` holds what JSON has no form for.
+  """
+  _atomic_write(Path(path), "w",
                 lambda fh: json.dump(obj, fh, indent=2, default=_json_default))
 
 

@@ -34,6 +34,7 @@ class _Store:
     self.issued = 0
     self.floor = 0
     self.saved = []              # (snapshot, [texts], reindex, lease)
+    self.closed = []             # (conversation, lease) of each close
     self.result = SAVE_WRITTEN
     self.raises = None
     self.on_issue = None
@@ -57,7 +58,8 @@ class _Store:
       self.on_issue(number)
     return number
 
-  def close_snapshot(self, conv_id):
+  def close_snapshot(self, conv_id, lease):
+    self.closed.append((conv_id, lease))
     self.issued += 1
     self.floor = self.issued
     return self.issued
@@ -1128,6 +1130,19 @@ def exercise_the_commit_presents_the_lease():
   assert [s[3] for s in store.saved] == [lease, lease]
 
 
+def exercise_a_close_presents_the_lease():
+  """It reserves the number of the commit, and only the holder of the
+  conversation may: the one that the turn was made for."""
+  store = _Store()
+  lease = object()
+  turn, conv, _events = _bound(store, lease=lease)
+  turn.close(TurnOutcome(kind=KIND_FINISHED))
+  assert store.closed == [(conv.meta.id, lease)], store.closed
+  turn.close(TurnOutcome(kind="crashed"))
+  turn.settle()
+  assert len(store.closed) == 1, store.closed
+
+
 def exercise_a_refused_commit_says_why_it_was_refused():
   """Storage knows why it refused the commit, and what it says of it goes to
   the user. The turn adds nothing: what to do next is for the driver, which
@@ -1145,6 +1160,41 @@ def exercise_a_refused_commit_says_why_it_was_refused():
   for why in ("another phenix.agent saved it", "its files cannot be read"):
     assert refused(SaveRefused(why)) == why
   assert refused(SAVE_REFUSED), "a failed commit with no reason"
+
+
+def exercise_a_commit_that_is_refused_in_passing_is_tried_once_more():
+  """Storage refuses a save as well if it cannot read the marker, or the files,
+  just then. That can be over at once, and a run with no window makes no later
+  save that would make up for it. So the commit is tried once more, with the
+  same snapshot and its number, and goes by what it is told then. A refusal that
+  lasts is taken the first time."""
+  from qttbx.widgets.chat.agent.storage import SaveRefused
+  passes = SaveRefused("the files cannot be read", passing=True)
+  lasts = SaveRefused("somebody else has the conversation")
+  for answers, tries, result, error in (
+      ([passes, SAVE_WRITTEN], 2, COMMITTED, ""),
+      ([passes, SAVE_SUPERSEDED], 2, COMMITTED, ""),
+      ([passes, lasts], 2, FAILED, lasts.reason),
+      ([passes, passes, SAVE_WRITTEN], 2, FAILED, passes.reason),
+      ([passes, OSError("disk full")], 2, FAILED, "disk full"),
+      ([lasts, SAVE_WRITTEN], 1, FAILED, lasts.reason)):
+    store, tried = _Store(), []
+
+    def answer():
+      tried.append(1)
+      store.result = answers[len(tried) - 1]
+      if isinstance(store.result, Exception):
+        raise store.result
+
+    store.on_save = answer
+    turn, _conv, _events = _bound(store, lease=object())
+    turn.close(TurnOutcome(kind=KIND_FINISHED, finish="clean"))
+    assert turn.settle() == result, (tries, result, turn.settle_result)
+    assert turn.settle_error == error, (error, turn.settle_error)
+    assert len(tried) == tries, (tries, tried)
+    assert all(saved == store.saved[0] for saved in store.saved), store.saved
+    assert store.saved[0][0] == store.issued == 1, (
+      store.saved, "the number of the close")
 
 
 class _Unwritable:
@@ -2005,7 +2055,9 @@ def exercise():
   exercise_settle_needs_a_closed_turn()
   exercise_the_three_results_of_settling()
   exercise_the_commit_presents_the_lease()
+  exercise_a_close_presents_the_lease()
   exercise_a_refused_commit_says_why_it_was_refused()
+  exercise_a_commit_that_is_refused_in_passing_is_tried_once_more()
   exercise_a_turn_whose_directory_cannot_be_written_saves_nothing()
   exercise_a_turn_whose_directory_can_be_written_again_is_saved()
   exercise_the_turns_lock_is_not_held_across_a_save()

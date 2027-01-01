@@ -493,7 +493,7 @@ def exercise_json_default_coerces_pydantic_but_raises_unknown():
 def exercise_store_attachment_cleans_up_tmp_on_replace_failure():
   """A store_attachment whose os.replace fails mid-write must not leave an
   orphaned <file>.tmp behind: the content-addressed write uses the same
-  try/finally cleanup _atomic_write_json has. The originating OSError still
+  try/finally cleanup atomic_write_json has. The originating OSError still
   propagates; the contract under test is solely the temp cleanup.
 
   Revert-proof: an inline tmp+os.replace without the cleanup leaves the .tmp

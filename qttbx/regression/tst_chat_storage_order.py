@@ -27,6 +27,8 @@ from qttbx.widgets.chat.agent import storage as storage_module
 from qttbx.widgets.chat.agent.storage import (
   ConversationStorage, LOCK_ACQUIRED, SAVE_REFUSED, SAVE_SUPERSEDED,
   SAVE_WRITTEN)
+from qttbx.widgets.chat.agent.turn import (
+  FAILED, KIND_FINISHED, Turn, TurnOutcome)
 
 
 def _text(role, text):
@@ -144,7 +146,7 @@ def exercise_a_close_raises_the_floor():
     _storage, lease = hold_conversation(conv, storage=storage)
     storage.save(conv, lease=lease)
     autosave = storage.issue_snapshot(conv.meta.id)
-    frozen = storage.close_snapshot(conv.meta.id)
+    frozen = storage.close_snapshot(conv.meta.id, lease)
     assert frozen > autosave
     partial = Conversation(meta=conv.meta,
                            messages=conv.messages + [_text("assistant", "par")])
@@ -239,7 +241,8 @@ def exercise_a_paused_autosave_publishes_nothing_once_the_floor_rises():
         on_disk = ["one"]
         with contextlib.ExitStack() as held:
           resume = held.enter_context(_paused_autosave(storage, conv, lease))
-          frozen = storage.close_snapshot(conv.meta.id)   # the turn is closed
+          # The turn is closed.
+          frozen = storage.close_snapshot(conv.meta.id, lease)
           if point == "after a failed final commit":
             def failing(tmp_path, path):
               raise OSError("no space")
@@ -334,7 +337,8 @@ def exercise_the_final_commit_follows_a_save_held_inside_its_replace():
       # Closing takes no lock a replace is made under: it returns at once.
       closed = []
       closer = threading.Thread(
-        target=lambda: closed.append(storage.close_snapshot(conv.meta.id)))
+        target=lambda: closed.append(
+          storage.close_snapshot(conv.meta.id, lease)))
       closer.start()
       closer.join(5)
       assert not closer.is_alive() and closed, "the close waited for a replace"
@@ -969,9 +973,10 @@ def _held_before_replacing(name):
 
 
 def _held_half_way(pause, real_rmtree):
+  """A delete, when the files are gone and the directory is not."""
   def rmtree(path, *args, **kwargs):
     if threading.current_thread().name == "first":
-      (Path(path) / "meta.json").unlink()
+      assert not (Path(path) / "meta.json").exists(), path
       pause.here()
     return real_rmtree(path, *args, **kwargs)
   return rmtree
@@ -996,7 +1001,7 @@ def exercise_an_older_scan_does_not_bring_back_what_was_deleted():
 
         def user():
           if act == "a delete":
-            gui.delete(other.meta.id)
+            gui.delete(other.meta.id, lease=other_lease)
           else:
             other.meta.title = "new name"
             assert gui.save(other, lease=other_lease) is True
@@ -1250,11 +1255,43 @@ def exercise_closing_before_any_save_reserves_no_number():
   follows is numbered when it is made."""
   with _project() as (tmp, storage):
     conv = _conv("one")
-    assert storage.close_snapshot(conv.meta.id) is None
-    _storage, lease = hold_conversation(conv, storage=storage)
+    _another, lease = hold_conversation(conv, project_dir=tmp)
+    with _patched("_known_root", None):
+      assert storage.close_snapshot(conv.meta.id, lease) is None
     assert storage.save_snapshot(
       conv, snapshot=None, lease=lease) == SAVE_WRITTEN
-    assert storage.close_snapshot(conv.meta.id) is not None
+    assert storage.close_snapshot(conv.meta.id, lease) is not None
+
+
+def exercise_a_late_close_does_not_raise_the_floor_of_the_next_owner():
+  """A turn that was left behind closes when its conversation has gone to the
+  next owner in this process, whose save has its number by then. The floor is
+  that owner's: the save is written. What the turn commits is refused, as it
+  was for its lease."""
+  with _project() as (tmp, storage):
+    conv = _conv("one")
+    _storage, first = hold_conversation(conv, storage=storage)
+    assert storage.save(conv, lease=first) is True
+    late = Turn(conv.meta.id)
+    late.bind(conversation=Conversation(
+      meta=conv.meta, messages=conv.messages + [_text("assistant", "late")]),
+      storage=storage, lease=first)
+    storage.release_lease(first)
+    _storage, second = hold_conversation(conv, storage=storage)
+    number = storage.issue_snapshot(conv.meta.id)
+    late.close(TurnOutcome(kind=KIND_FINISHED, finish="clean"))
+    conv.append(_text("assistant", "two"))
+    saved = storage.save_snapshot(conv, snapshot=number, lease=second)
+    assert saved == SAVE_WRITTEN, (
+      "the next owner's save was refused", getattr(saved, "reason", saved))
+    assert late.settle() == FAILED
+    assert "no longer holds" in late.settle_error, late.settle_error
+    assert _texts(storage.load(conv.meta.id)) == ["one", "two"]
+    # Nothing is reserved either for who has no lease at all. The holder's
+    # close takes the next number.
+    for lease in (first, None):
+      assert storage.close_snapshot(conv.meta.id, lease) is None
+    assert storage.close_snapshot(conv.meta.id, second) == number + 1
 
 
 def exercise():
@@ -1285,6 +1322,7 @@ def exercise():
   exercise_a_row_with_an_unsafe_id_does_not_force_a_rescan()
   exercise_a_number_that_is_no_integer_counts_as_none()
   exercise_closing_before_any_save_reserves_no_number()
+  exercise_a_late_close_does_not_raise_the_floor_of_the_next_owner()
 
 
 if __name__ == "__main__":

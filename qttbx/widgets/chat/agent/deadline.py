@@ -1,8 +1,8 @@
 """One deadline for all that is left to do on the way out.
 
 A window that closes, or a run without one that ends, still waits for its
-worker, saves the turn, gives the conversation back, and closes the agent and
-its connections. Each of these can block: on a server that does not answer, or
+worker, saves the turn, closes the agent and its connections, and gives the
+conversation back. Each of these can block: on a server that does not answer, or
 on a file system that does not. An ``ExitDeadline`` bounds them together. It
 begins when the shutdown is requested, and each step has what is left of it.
 
@@ -10,14 +10,16 @@ A step that can block is a *stage*. It runs on a thread of its own, and is left
 behind when the time is up: nobody waits for it any more, and it goes on for as
 long as the process does. It can still write then.
 
-So the lease on the conversation is revoked before anything that was left behind
-could begin to replace the transcript or its metadata: such a save is refused
-(``storage.release_lease``), and one that is inside its replace keeps the
-marker, and with it the next owner out, until it is done. No other write to the
-conversation's directory presents the lease, so one that was left behind can
-still land when somebody else has the conversation. An agent that is closing,
-for instance, can then put what it knew of its jobs in the place of what the
-next owner has recorded.
+So the lease on the conversation is given back at the end, whatever was left
+behind, and it is revoked before the marker is removed. What was left behind and
+has not begun to write by then is refused: a save of the transcript or its
+metadata, and every write that is made for the holder of the lease
+(``storage.Holder``), such as what an agent that is closing knows of its jobs,
+and the last of its session. A write that has begun keeps the marker, and with
+it the next owner out, until it is done (``storage.release_lease``). Two writes
+present no lease, and can still land when somebody else has the conversation: a
+sub-agent's record and an attachment. Each is a file of its own, which replaces
+nothing.
 
 Nothing here ends the process, and nor does a window or a runner: they can be
 part of another program. The executable does, once it has asked

@@ -127,6 +127,12 @@ def _acquire_in_another_process(tmp, conv_id):
   return out.stdout.strip().splitlines()[-1]
 
 
+def _deleted_by_another_process(storage, conv_id):
+  """What is left of a conversation that another process deletes while this one
+  holds it: nothing on disk, and nobody here is told."""
+  shutil.rmtree(str(storage.conv_dir(conv_id)))
+
+
 def _spawn_live_process():
   return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
 
@@ -1182,7 +1188,7 @@ def exercise_a_look_leaves_the_modes_of_the_directories_alone():
       else:
         storage.clear_conversation_lock(cid)
         if state == "deleted":
-          storage.delete(cid)
+          _deleted_by_another_process(storage, cid)
         for d in above:                 # the group may read it from now on
           os.chmod(d, 0o750)
       before = [d.stat().st_mode & 0o777 for d in above]
@@ -1289,7 +1295,7 @@ def exercise_a_look_at_the_marker_does_not_bring_a_directory_back():
         _write_as_another_process(storage, cid, 5, 5, text="THEIRS")
         assert storage.defend_lease(lease) == LOCK_ACQUIRED
         assert lease.behind is True
-      storage.delete(cid)
+      _deleted_by_another_process(storage, cid)
       before = sorted(str(p) for p in tmp.rglob("*"))
 
       def looks(can):
@@ -1548,6 +1554,38 @@ def exercise_a_release_waits_for_the_last_of_two_to_remove_the_marker():
           save.join(10)
       assert not _marker(storage, cid).exists(), last
       assert other.acquire_lease(cid)[0] == LOCK_ACQUIRED, last
+
+
+def exercise_a_release_with_no_marker_waits_for_the_save_in_its_replace():
+  """No marker could be written, and the lease is given back while a save under
+  it is inside its replace. The next owner in this process is let in when that
+  save is over. Before, it would load what the save is about to replace, and
+  save that over it."""
+  for ends in ("is written", "raises, and is on disk", "raises"):
+    with _project() as (tmp, storage, _log):
+      conv = _conv("one")
+      cid = conv.meta.id
+      save_and_release(storage, conv)
+      lease = _without_a_marker(storage, cid)
+      other = ConversationStorage(tmp, log=null_out())
+      conv.append(_text("assistant", "two"))
+      with _no_marker(), \
+           _stalled_save(storage, conv, lease, ends=ends) as resume:
+        storage.release_lease(lease)
+        assert lease.revoked and not _marker(storage, cid).exists(), ends
+        for asked in (storage, other):
+          assert asked.acquire_lease(cid) == (LOCK_HELD, None), (
+            ends, "let in while the former owner's save is in its replace")
+        assert resume() == (
+          SAVE_WRITTEN if ends == "is written" else "raised"), ends
+      status, second = other.acquire_lease(cid)
+      assert status == LOCK_ACQUIRED and second.has_marker, (ends, status)
+      loaded = other.load(cid)
+      assert _texts(loaded) == (
+        ["one"] if ends == "raises" else ["one", "two"]), ends
+      loaded.append(_text("user", "three"))
+      assert other.save(loaded, lease=second) is True, ends
+      assert _texts(storage.load(cid)) == _texts(loaded), ends
 
 
 def _without_a_marker(storage, conv_id, permanent=False):
@@ -2733,6 +2771,9 @@ def exercise_a_poll_that_decides_when_a_save_of_ours_is_over():
                         read_then_let_go):
             assert storage.defend_lease(lease) == LOCK_ACQUIRED, where
           assert len(looks) >= look, where
+          if (at, ends, look) == ("messages.json", "is written", 2):
+            assert storage.own_lock_intact(cid), (
+              "taken back for what our own save has replaced", where)
         assert storage.defend_lease(lease) == LOCK_ACQUIRED, where
         assert lease.behind is theirs, where
         assert _marker(storage, cid).exists() is not theirs, where
@@ -2823,7 +2864,7 @@ def exercise_a_save_that_finds_itself_behind_gives_the_marker_back():
           if taken.endswith("loaded"):
             conv = storage.load(cid)
           else:                         # the user has deleted it meanwhile
-            storage.delete(cid)
+            _deleted_by_another_process(storage, cid)
             assert storage.save(conv, lease=lease) is True, where
             assert storage.defend_lease(lease) == LOCK_ACQUIRED, where
         assert storage.own_lock_intact(cid) and not lease.behind, where
@@ -3918,7 +3959,9 @@ def exercise_a_poll_that_reads_just_before_our_replace_is_not_misled():
 def exercise_a_refused_save_says_why():
   """The log is where a refused autosave shows, and a turn whose commit was
   refused passes the reason on to the user. Each reason has its own words in
-  both, and what the user reads says nothing that a program should do."""
+  both, and what the user reads says nothing that a program should do. What a
+  program can do is told apart by ``passing``: a refusal for a file that cannot
+  be read can be over the next moment, and no other can."""
   # The words of the log, and those for the user. A save that others overtook
   # is no news for the log.
   reasons = {
@@ -3967,7 +4010,7 @@ def exercise_a_refused_save_says_why():
             else:
               raise AssertionError("the save did not fail")
         elif case == "a later end":
-          storage.close_snapshot(cid)
+          storage.close_snapshot(cid, lease)
         if "held" in case:
           during.enter_context(held_by_another_process(storage, cid))
         log.truncate(0)
@@ -3976,6 +4019,8 @@ def exercise_a_refused_save_says_why():
           conv, snapshot=turn._frozen_number, lease=turn.lease)
       # Other code compares the status with the constant.
       assert status == SAVE_REFUSED and status != SAVE_WRITTEN, (case, status)
+      assert status.passing is (case in ("unreadable", "files")), (
+        case, status.passing)
       said = turn.settle_error
       assert status.reason == said, (case, status.reason, said)
       found = sorted(words for words in user_words if words in said)
@@ -4202,6 +4247,7 @@ def exercise():
   exercise_a_release_just_before_an_attempt_at_the_marker_prevents_it()
   exercise_a_marker_of_ours_that_was_left_behind_gets_its_owner()
   exercise_a_release_waits_for_the_last_of_two_to_remove_the_marker()
+  exercise_a_release_with_no_marker_waits_for_the_save_in_its_replace()
   exercise_a_conversation_saved_elsewhere_is_loaded_before_it_is_saved()
   exercise_a_lease_says_that_it_is_behind()
   exercise_a_poll_that_cannot_write_the_marker_still_says_it_is_behind()

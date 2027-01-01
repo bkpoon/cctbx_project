@@ -296,7 +296,7 @@ class Turn:
         about a lease that says ``unwritable``; ``None`` for a turn that saves
         nothing.
     lease : object
-        Presented to storage with every write.
+        Presented to storage with every write, and as the turn is closed.
     reply : object
         What whoever runs the turn keeps for it.
     sink : callable
@@ -752,11 +752,12 @@ class Turn:
             child_error = exc
       # The number is reserved, and the floor raised to it, outside the turn's
       # lock: the two locks are never held together. An autosave that passed
-      # its state check took its number before this one.
+      # its state check took its number before this one. None is reserved if
+      # the lease has ended meanwhile; the commit is refused for that.
       storage = self._storage
       if storage is not None and self._committable \
          and self._frozen is not None:
-        self._frozen_number = storage.close_snapshot(self.conv_id)
+        self._frozen_number = storage.close_snapshot(self.conv_id, self.lease)
     finally:
       self._numbered.set()
     return own_error, child_error
@@ -808,6 +809,9 @@ class Turn:
 
   def settle(self):
     """Closed to settled: make the one final commit.
+
+    If storage refuses it in passing (``SaveRefused.passing``), it is tried once
+    more, at once: there may be no later save to make up for it.
 
     Called by whoever made the turn. A second caller waits for the first and
     gets its result, however long the commit takes. So a driver on its way out,
@@ -864,8 +868,14 @@ class Turn:
         # The frozen snapshot shares the conversation's metadata, so the id is
         # also what the live conversation holds from here on.
         frozen.meta.agent_session_id = point[0]
-      status = storage.save_snapshot(
-        frozen, reindex=True, snapshot=self._frozen_number, lease=self.lease)
+
+      def save():
+        return storage.save_snapshot(
+          frozen, reindex=True, snapshot=self._frozen_number, lease=self.lease)
+
+      status = save()
+      if getattr(status, "passing", False):      # a plain status has none
+        status = save()
     except Exception as exc:
       return FAILED, str(exc) or type(exc).__name__
     if status == SAVE_REFUSED:
